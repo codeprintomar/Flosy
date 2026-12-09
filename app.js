@@ -1,6 +1,8 @@
 /* =========================================================================
-   Flosy — Student Money Manager
-   Single-file offline app. All data lives in localStorage on this device.
+   Flosy — Student Money Manager (v1.4)
+   Firebase Auth for the account, Firestore for the data (users/{uid}), with a
+   merge-safe sync engine and a local cache so the app opens instantly and keeps
+   working offline. Receipt photos live in users/{uid}/receipts/{txId}.
    ========================================================================= */
 
 const uid = () => 'x' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -51,6 +53,8 @@ function freshState() {
     incomeSources: [],
     quickAddButtons: [], // {id, icon, label, envelopeId, amount}
     owedToYou: [],       // {id, person, amount, date, note, returned}
+    jameya: [],          // rotating savings circles (جمعية)
+    reports: [],         // monthly reports that were generated {id:'YYYY-MM', generatedAt}
     upcoming: [],        // {id, name, amount, date, note}
     cashDenominations: [], // {denomination, count} — tracks physical bills/coins on hand
     transportRoutes: [],   // {id, name, from, to, catId, roundTrip, legs:[{vehicle,price,label}], vehicle, price, icon}
@@ -59,44 +63,207 @@ function freshState() {
 }
 
 let state = freshState();
+
+/* ============================ SYNC ENGINE (merge-safe) ============================
+   Every record gets a timestamp in state._sync.records[collection][id], and a delete
+   leaves a tombstone in state._sync.tombstones[collection][id]. On login, and on every
+   live update from Firestore, local and cloud are merged record by record instead of
+   one side overwriting the other. Two devices are safe: the newest version of each
+   record wins, and a delete on one device is not resurrected by an older copy on
+   another. Edits made offline are kept and pushed when the connection comes back.
+   ================================================================================ */
+const SYNC_COLLECTIONS = ['transactions','books','lessons','savingsGoals','plannedExpenses','owedToYou','upcoming','jameya','envelopes','wallets','quickAddButtons','incomeSources','customCategories','transportRoutes','cashDenominations','recurring','reports'];
+const SYNC_DEBOUNCE_MS = 600;
+const SYNC_RETRY_MS = 20000;
+
+function emptySyncMeta(){ return { records:{}, tombstones:{}, settings:{}, savedAt:0 }; }
+function ensureSyncMeta(st){
+  if (!st._sync || typeof st._sync !== 'object') st._sync = emptySyncMeta();
+  const m = st._sync;
+  if (!m.records) m.records = {};
+  if (!m.tombstones) m.tombstones = {};
+  if (!m.settings) m.settings = {};
+  return m;
+}
+function cloneJson(x){ return x == null ? x : JSON.parse(JSON.stringify(x)); }
+function stripSyncMeta(st){ const copy = Object.assign({}, st); delete copy._sync; return copy; }
+// Records are matched by id; the cash-denomination rows are keyed by their value instead.
+function recKey(coll, r){
+  if (!r) return null;
+  if (coll === 'cashDenominations') return r.denomination != null ? 'd' + r.denomination : null;
+  return r.id || null;
+}
+function snapshotOf(st){
+  const snap = {};
+  SYNC_COLLECTIONS.forEach(function(c){ snap[c] = cloneJson(Array.isArray(st[c]) ? st[c] : []); });
+  snap.settings = cloneJson(st.settings || {});
+  return snap;
+}
+// Stamp what changed since the last saved snapshot (new/changed records, deleted ids).
+function stampChanges(st, snapshot){
+  const meta = ensureSyncMeta(st);
+  const now = Date.now();
+  SYNC_COLLECTIONS.forEach(function(coll){
+    const recs = Array.isArray(st[coll]) ? st[coll] : [];
+    const snap = (snapshot && Array.isArray(snapshot[coll])) ? snapshot[coll] : [];
+    const metaR = meta.records[coll] = meta.records[coll] || {};
+    const tomb  = meta.tombstones[coll] = meta.tombstones[coll] || {};
+    const snapById = {}; snap.forEach(function(r){ const k = recKey(coll, r); if (k) snapById[k] = r; });
+    const live = {};
+    recs.forEach(function(r){
+      const k = recKey(coll, r);
+      if (!k) return;
+      live[k] = 1;
+      const before = snapById[k];
+      if (!before || JSON.stringify(before) !== JSON.stringify(r)) metaR[k] = now;
+      if (!metaR[k]) metaR[k] = now;
+      if (tomb[k]) delete tomb[k];
+    });
+    snap.forEach(function(r){
+      const k = recKey(coll, r);
+      if (k && !live[k]) { tomb[k] = now; delete metaR[k]; }
+    });
+  });
+  const sSnap = (snapshot && snapshot.settings) || {};
+  meta.settings = meta.settings || {};
+  Object.keys(st.settings || {}).forEach(function(k){
+    if (JSON.stringify(sSnap[k]) !== JSON.stringify(st.settings[k])) meta.settings[k] = now;
+    if (!meta.settings[k]) meta.settings[k] = now;
+  });
+  meta.savedAt = now;
+  return st;
+}
+function mergeStates(local, cloud){
+  if (!cloud) return local;
+  const out = cloneJson(local) || freshState();
+  const lMeta = ensureSyncMeta(local), cMeta = ensureSyncMeta(cloud);
+  const outMeta = ensureSyncMeta(out);
+  const now = Date.now();
+  SYNC_COLLECTIONS.forEach(function(coll){
+    const lArr = Array.isArray(local[coll]) ? local[coll] : [];
+    const cArr = Array.isArray(cloud[coll]) ? cloud[coll] : [];
+    const lById = {}, cById = {};
+    lArr.forEach(function(r){ const k = recKey(coll, r); if (k) lById[k] = r; });
+    cArr.forEach(function(r){ const k = recKey(coll, r); if (k) cById[k] = r; });
+    const lr = (lMeta.records[coll] || {}), cr = (cMeta.records[coll] || {});
+    const lt = (lMeta.tombstones[coll] || {}), ct = (cMeta.tombstones[coll] || {});
+    const ids = new Set([].concat(Object.keys(lById), Object.keys(cById), Object.keys(lt), Object.keys(ct)));
+    const merged = [], mr = {}, mt = {};
+    ids.forEach(function(id){
+      const lTs = lr[id] || 0, cTs = cr[id] || 0;
+      const delTs = Math.max(lt[id] || 0, ct[id] || 0);
+      const liveTs = Math.max(lTs, cTs);
+      if (delTs && delTs >= liveTs) { mt[id] = delTs; return; }
+      const pick = (cById[id] && (!lById[id] || cTs > lTs)) ? cById[id] : (lById[id] || cById[id]);
+      if (!pick) return;
+      merged.push(pick);
+      mr[id] = liveTs || now;
+    });
+    out[coll] = merged;
+    outMeta.records[coll] = mr;
+    outMeta.tombstones[coll] = mt;
+  });
+  const ls = local.settings || {}, cs = cloud.settings || {};
+  const lsm = lMeta.settings || {}, csm = cMeta.settings || {};
+  const sOut = {}, smOut = {};
+  new Set([].concat(Object.keys(ls), Object.keys(cs))).forEach(function(k){
+    const lTs = lsm[k] || 0, cTs = csm[k] || 0;
+    if (cTs > lTs) { sOut[k] = cs[k]; smOut[k] = cTs; }
+    else if (k in ls) { sOut[k] = ls[k]; smOut[k] = lTs || now; }
+    else { sOut[k] = cs[k]; smOut[k] = cTs || now; }
+  });
+  out.settings = Object.assign({}, ls, sOut);
+  outMeta.settings = smOut;
+  outMeta.savedAt = Math.max(lMeta.savedAt || 0, cMeta.savedAt || 0);
+  return out;
+}
 function loadLocalCache(id) {
   try {
     const raw = localStorage.getItem(storeKeyFor(id));
     if (!raw) return null;
-    return Object.assign(freshState(), JSON.parse(raw));
+    const parsed = Object.assign(freshState(), JSON.parse(raw));
+    ensureSyncMeta(parsed);
+    return parsed;
   } catch (e) { return null; }
 }
-// Pulls this account's data from Firestore (falling back to the local cache
-// while offline), then keeps `state` in sync. Called right after login.
+function persistLocal(id) {
+  try { localStorage.setItem(storeKeyFor(id), JSON.stringify(state)); } catch (e) { /* storage full */ }
+}
+let __lastSavedSnapshot = null;
+let __lastPushedJson = '';
+let __saveDebounce = null;
+let __retryTimer = null;
+
+// Pull this account's data from Firestore and MERGE it with the local cache.
 async function hydrateStateFromCloud(id) {
   const cached = loadLocalCache(id);
-  if (cached) state = cached; // show cached data immediately, no spinner wait
+  if (cached) { state = cached; ensureSyncMeta(state); }
   try {
-    const cloudData = await window.FB.loadUserData(id);
-    if (cloudData) {
-      state = Object.assign(freshState(), cloudData);
-      localStorage.setItem(storeKeyFor(id), JSON.stringify(state));
+    const cloud = await window.FB.loadUserData(id);
+    if (cloud) {
+      state = mergeStates(state, cloud);
+      ensureSyncMeta(state);
+      persistLocal(id);
+      __lastSavedSnapshot = snapshotOf(state);
+      if (JSON.stringify(stripSyncMeta(state)) !== JSON.stringify(stripSyncMeta(cloud))) queueCloudSave(0);
+      __lastPushedJson = JSON.stringify(cloud);
     } else {
-      // brand-new account (or first login on this device with nothing synced yet)
       state = cached || freshState();
-      await window.FB.saveUserData(id, state);
+      ensureSyncMeta(state);
+      __lastSavedSnapshot = snapshotOf(state);
+      await pushToCloud(id); // brand-new account: create the document
     }
   } catch (e) {
-    // offline or Firestore unreachable — keep using the local cache silently
     if (!cached) state = freshState();
+    ensureSyncMeta(state);
+    __lastSavedSnapshot = snapshotOf(state);
+    window.__syncError = (e && (e.code || e.message)) || 'load-failed';
   }
 }
-let __saveDebounce = null;
 function saveState() {
   const id = getActiveProfileId();
   if (!id) return;
-  localStorage.setItem(storeKeyFor(id), JSON.stringify(state));
+  persistLocal(id);
   if (!window.FB) return;
-  clearTimeout(__saveDebounce);
-  __saveDebounce = setTimeout(() => {
-    window.FB.saveUserData(id, state).catch(() => { /* offline — local cache still has it, will resync on next save */ });
-  }, 500);
+  queueCloudSave(SYNC_DEBOUNCE_MS);
 }
+function queueCloudSave(delay) {
+  clearTimeout(__saveDebounce);
+  __saveDebounce = setTimeout(function(){ pushToCloud(getActiveProfileId()); }, delay == null ? SYNC_DEBOUNCE_MS : delay);
+}
+async function pushToCloud(id) {
+  if (!id || !window.FB) return;
+  const snapshot = snapshotOf(state);
+  stampChanges(state, __lastSavedSnapshot);
+  __lastSavedSnapshot = snapshot;
+  const payload = cloneJson(state);
+  try {
+    await window.FB.saveUserData(id, payload);
+    __lastPushedJson = JSON.stringify(payload);
+    window.__syncError = null;
+    if (__retryTimer) { clearInterval(__retryTimer); __retryTimer = null; }
+  } catch (e) {
+    window.__syncError = (e && (e.code || e.message)) || 'save-failed';
+    persistLocal(id);
+    if (!__retryTimer) __retryTimer = setInterval(function(){ if (window.__syncError) pushToCloud(getActiveProfileId()); }, SYNC_RETRY_MS);
+  }
+}
+// A live update arrived (another device, or the echo of our own write).
+function applyRemoteState(cloud) {
+  if (!cloud || !getActiveProfileId()) return;
+  const incoming = JSON.stringify(cloud);
+  if (incoming === __lastPushedJson) return;
+  const before = JSON.stringify(stripSyncMeta(state));
+  state = mergeStates(state, cloud);
+  ensureSyncMeta(state);
+  persistLocal(getActiveProfileId());
+  const after = JSON.stringify(stripSyncMeta(state));
+  __lastSavedSnapshot = snapshotOf(state);
+  __lastPushedJson = incoming;
+  if (after !== before) render();
+  if (after !== JSON.stringify(stripSyncMeta(cloud))) queueCloudSave(800);
+}
+window.addEventListener('online', function(){ if (window.__syncError) pushToCloud(getActiveProfileId()); });
 
 /* -------------------- Offline receipt queue (IndexedDB) ------------------
    When a receipt photo can't be uploaded to Supabase (offline / error), we
@@ -398,14 +565,26 @@ function getWallet(id) { return state.wallets.find(w => w.id === id); }
 
 function totalIncome() { return state.transactions.filter(t => t.type === 'income').reduce((a, b) => a + b.amount, 0); }
 function totalExpense() { return state.transactions.filter(t => t.type === 'expense').reduce((a, b) => a + b.amount, 0); }
-function totalBalance() { return totalIncome() - totalExpense(); }
+function totalJameyaPayouts() { return state.transactions.filter(t => t.type === 'jameyaPayout').reduce((a, b) => a + b.amount, 0); }
+// Money that came back to a wallet because someone paid you what they owed (a lesson or a book
+// that a parent reimbursed). It raises the balance but it is NOT income and NOT an expense.
+function totalReimbursements() { return state.transactions.filter(t => t.type === 'reimbursement').reduce((a, b) => a + b.amount, 0); }
+function totalGoalWithdraws() { return state.transactions.filter(t => t.type === 'goalWithdraw').reduce((a, b) => a + b.amount, 0); }
+function totalBalance() { return totalIncome() - totalExpense() + totalJameyaPayouts() + totalReimbursements() + totalGoalWithdraws(); }
 function reservedMoney() {
   const goalReserved = state.savingsGoals.reduce((a, g) => a + g.current, 0);
   const plannedReserved = state.plannedExpenses.filter(p => p.reserved).reduce((a, p) => a + p.amount, 0);
-  return goalReserved + plannedReserved;
+  const jameyaReserved = jameyaUpcomingReserved(); // next instalment of each circle
+  const recurringReserved = recurringDueThisMonth().reduce((a, r) => a + (Number(r.amount) || 0), 0);
+  return goalReserved + plannedReserved + jameyaReserved + recurringReserved;
 }
-function availableMoney() { return totalBalance() - reservedMoney() - owedToYouTotal() - upcomingTotal(); }
-function owedToYouTotal() { return (state.owedToYou || []).filter(o => !o.returned).reduce((a, b) => a + b.amount, 0); }
+// A receivable that is linked to a payment already recorded as an expense has ALREADY left a
+// wallet, so subtracting it again would count the same 500 twice. Only unlinked ones (money lent
+// with no expense behind it) are subtracted here.
+function owedUnlinkedTotal() { return (state.owedToYou || []).filter(o => !o.returned && !o.linkedTxId).reduce((a, b) => a + owedRemaining(b), 0); }
+function availableMoney() { return totalBalance() - reservedMoney() - owedUnlinkedTotal() - upcomingTotal(); }
+function owedRemaining(o) { return Math.max(0, (Number(o.amount) || 0) - (Number(o.paidAmount) || 0)); }
+function owedToYouTotal() { return (state.owedToYou || []).filter(o => !o.returned).reduce((a, b) => a + owedRemaining(b), 0); }
 function upcomingTotal() { return (state.upcoming || []).reduce((a, b) => a + b.amount, 0); }
 function savingsTotal() { return state.savingsGoals.reduce((a, g) => a + g.current, 0); }
 
@@ -413,6 +592,9 @@ function walletBalance(walletId) {
   let bal = 0;
   state.transactions.forEach(tr => {
     if (tr.type === 'income' && tr.walletId === walletId) bal += tr.amount;
+    if (tr.type === 'jameyaPayout' && tr.walletId === walletId) bal += tr.amount;
+    if (tr.type === 'reimbursement' && tr.walletId === walletId) bal += tr.amount;
+    if (tr.type === 'goalWithdraw' && tr.walletId === walletId) bal += tr.amount;
     if (tr.type === 'expense' && tr.walletId === walletId) bal -= tr.amount;
     if (tr.type === 'walletTransfer') {
       if (tr.fromWalletId === walletId) bal -= tr.amount;
@@ -433,6 +615,13 @@ function monthTx(offset = 0) {
   return state.transactions.filter(tr => String(tr.date || '').slice(0, 7) === key);
 }
 function monthIncome(offset = 0) { return monthTx(offset).filter(t => t.type === 'income').reduce((a, b) => a + b.amount, 0); }
+function isPotTx(t) { return t.type === 'expense' && t.savingsPot === true; }
+function isSubTx(t) { return t.type === 'expense' && t.transportSub === true; }
+// Spending that is actually consumption (a جمعية payment is saving, not spending).
+function monthSpend(offset = 0) { return monthTx(offset).filter(t => t.type === 'expense' && !isPotTx(t)).reduce((a, b) => a + b.amount, 0); }
+// Day-to-day spending: also leaves out lumpy monthly transport subscriptions.
+function monthSpendDaily(offset = 0) { return monthTx(offset).filter(t => t.type === 'expense' && !isPotTx(t) && !isSubTx(t)).reduce((a, b) => a + b.amount, 0); }
+function monthSubTotal(offset = 0) { return monthTx(offset).filter(t => isSubTx(t)).reduce((a, b) => a + b.amount, 0); }
 function monthExpense(offset = 0) { return monthTx(offset).filter(t => t.type === 'expense').reduce((a, b) => a + b.amount, 0); }
 function monthSaving(offset = 0) {
   return monthTx(offset).filter(t => t.type === 'envelopeTransfer' && t.toEnvelopeId === 'env_savings').reduce((a, b) => a + b.amount, 0)
@@ -521,6 +710,10 @@ function render() {
   else if (currentScreen === 'cashManager') body = renderCashManager();
   else if (currentScreen === 'transportRoutes') body = renderTransportRoutes();
   else if (currentScreen === 'transportReport') body = renderTransportReport();
+  else if (currentScreen === 'jameya') body = renderJameya();
+  else if (currentScreen === 'recurring') body = renderRecurring();
+  else if (currentScreen === 'budgets') body = renderBudgets();
+  else if (currentScreen === 'monthlyReport') body = renderMonthlyReport();
 
   app.innerHTML = `
     <div class="topbar">
@@ -536,6 +729,7 @@ function render() {
     ${renderBottomNav()}
   `;
   runDeferredCharts();
+  if (currentScreen === 'monthlyReport') { requestAnimationFrame(scaleReportSheet); setTimeout(scaleReportSheet, 0); setTimeout(scaleReportSheet, 120); }
 }
 
 function screenTitle() {
@@ -551,7 +745,11 @@ function screenTitle() {
     upcoming: t('upcomingMoney'),
     cashManager: t('cashManager'),
     transportRoutes: t('transportRoutes'),
-    transportReport: t('transportReport') };
+    transportReport: t('transportReport'),
+    jameya: state.settings.language==='ar' ? 'الجمعيات' : 'Savings circles',
+    recurring: state.settings.language==='ar' ? 'المصاريف المتكررة' : 'Recurring expenses',
+    budgets: state.settings.language==='ar' ? 'الميزانيات' : 'Budgets',
+    monthlyReport: state.settings.language==='ar' ? 'تقرير الشهر' : 'Monthly report' };
   return map[currentScreen] || t('appName');
 }
 
@@ -759,7 +957,7 @@ function renderDashboard() {
   recalcEnvelopeBalances();
   const alerts = computeAlerts();
   const tb = totalBalance(), av = availableMoney(), rv = reservedMoney();
-  const otu = owedToYouTotal(), upc = upcomingTotal(), sav = savingsTotal();
+  const otu = owedToYouTotal(), upc = upcomingTotal(), sav = savingsTotal(); // still used by the report/alerts helpers
   const mi = monthIncome(), me = monthExpense(), ms = monthSaving();
   const recent = [...state.transactions].sort((a,b)=> (b.createdAt||0)-(a.createdAt||0)).slice(0,6);
   const qabs = state.quickAddButtons || [];
@@ -769,7 +967,8 @@ function renderDashboard() {
       <div class="label">${t('totalBalance')}</div>
       <div class="amount">${money(tb)}</div>
       <div class="hero-row">
-        <div class="hero-chip"><div class="l">💵 ${t('available')}</div><div class="v">${money(av)}</div></div>
+        <div class="hero-chip"><div class="l">💸 ${state.settings.language === 'ar' ? 'إجمالي المصاريف' : 'Total spent'}</div><div class="v">${money(totalExpense())}</div></div>
+        <div class="hero-chip"><div class="l">💵 ${state.settings.language === 'ar' ? 'متاح للصرف' : 'Available to spend'}</div><div class="v">${money(av)}</div></div>
         <div class="hero-chip"><div class="l">🔒 ${t('reserved')}</div><div class="v">${money(rv)}</div></div>
       </div>
       <div class="hero-row" style="margin-top:8px;">
@@ -808,6 +1007,10 @@ function renderDashboard() {
     <div class="section-head"><h2>${t('smartAlerts')}</h2><button class="link" onclick="nav('alerts')">${t('seeAll')}</button></div>
     ${alerts.slice(0,2).map(alertCardHtml).join('')}` : ''}
 
+    ${monthlyReportNudge()}
+    ${recurringDueThisMonth().length ? recurringDashboardCard() : ''}
+    ${jameyaList().length ? jameyaDashboardCard() : ''}
+
     <div class="section-head"><h2>${t('myEnvelopes')}</h2><button class="link" onclick="nav('envelopes')">${t('seeAll')}</button></div>
     <div class="env-grid">${state.envelopes.slice(0,6).map(envCardHtml).join('')}</div>
 
@@ -838,24 +1041,37 @@ function txIcon(tr) {
   if (tr.type === 'income') return '⬇️';
   if (tr.type === 'expense') { const e = getEnvelope(tr.envelopeId); return e ? e.icon : '💸'; }
   if (tr.type === 'envelopeTransfer' || tr.type === 'walletTransfer') return '🔄';
+  if (tr.type === 'reimbursement') return '↩️';
+  if (tr.type === 'goalWithdraw') return '↩️';
   if (tr.type === 'goalSave') return '🎯';
   return '💰';
 }
 function txTitle(tr) {
   if (tr.type === 'income') return `${t('addMoney')} — ${sourceLabel(tr.source)}`;
+  if (tr.type === 'jameyaPayout') { const j = jameyaList().find(x => x.id === tr.jameyaId); return `🔄 ${isArabic() ? 'قبضت جمعية' : 'Circle payout'}${j ? ' — ' + j.name : ''}`; }
   if (tr.type === 'expense') { const e = getEnvelope(tr.envelopeId); return tr.description || (e ? envLabel(e) : t('expenses')); }
   if (tr.type === 'envelopeTransfer') { const f=getEnvelope(tr.fromEnvelopeId), to=getEnvelope(tr.toEnvelopeId); return `${f?envLabel(f):''} → ${to?envLabel(to):''}`; }
   if (tr.type === 'walletTransfer') { const f=getWallet(tr.fromWalletId), to=getWallet(tr.toWalletId); return `${f?walLabel(f):''} → ${to?walLabel(to):''}`; }
   if (tr.type === 'goalSave') { const g = state.savingsGoals.find(x=>x.id===tr.goalId); return `🎯 ${g?g.name:''}`; }
+  if (tr.type === 'goalWithdraw') {
+    const g = state.savingsGoals.find(x=>x.id===tr.goalId);
+    return `↩️ ${isArabic() ? 'رجعت من التوفير' : 'Back from savings'}${g ? ' — ' + g.name : ''}`;
+  }
+  if (tr.type === 'reimbursement') {
+    const who = tr.person || (isArabic() ? 'حد' : 'someone');
+    const what = tr.sourceName ? ' — ' + tr.sourceName : '';
+    return `↩️ ${isArabic() ? 'رجعت من' : 'Reimbursed by'} ${who}${what}`;
+  }
   return tr.note || '';
 }
 function txRowHtml(tr) {
-  const sign = tr.type === 'income' ? 'pos' : (tr.type === 'expense' || tr.type === 'goalSave') ? 'neg' : 'neu';
-  const amt = (tr.type === 'income') ? `+${fmt(tr.amount)}` : (tr.type === 'expense' || tr.type === 'goalSave') ? `-${fmt(tr.amount)}` : fmt(tr.amount);
+  const isReimb = (tr.type === 'reimbursement' || tr.type === 'goalWithdraw');
+  const sign = isReimb ? 'neu' : (tr.type === 'income' || tr.type === 'jameyaPayout') ? 'pos' : (tr.type === 'expense' || tr.type === 'goalSave') ? 'neg' : 'neu';
+  const amt = isReimb ? `+${fmt(tr.amount)}` : (tr.type === 'income' || tr.type === 'jameyaPayout') ? `+${fmt(tr.amount)}` : (tr.type === 'expense' || tr.type === 'goalSave') ? `-${fmt(tr.amount)}` : fmt(tr.amount);
   return `
   <div class="list-row">
     <div class="ico-badge">${txIcon(tr)}</div>
-    <div class="mid"><div class="t1">${txTitle(tr)}</div><div class="t2">${tr.date}${tr.walletId? ' · '+walLabel(getWallet(tr.walletId)||{}):''}</div></div>
+    <div class="mid"><div class="t1">${txTitle(tr)}</div><div class="t2">${tr.date}${tr.walletId? ' · '+walLabel(getWallet(tr.walletId)||{}):''}${tr.cashReceived && Object.keys(tr.cashReceived).length ? ' · 💵 '+denSummary(tr.cashReceived) : ''}</div></div>
     <div class="amt ${sign}">${amt} ${state.settings.currency}</div>
   </div>`;
 }
@@ -899,6 +1115,31 @@ function computeAlerts() {
       if (pct >= 0.8) alerts.push({ level: 'info', ico: '💾', text: `${g.name}: ${Math.round(pct*100)}% ${isAr?'من الهدف — قربت!':'of goal — almost there!'}` });
       else if (pct >= 0.5) alerts.push({ level: 'info', ico: '💾', text: `${g.name}: ${Math.round(pct*100)}% ${isAr?'من الهدف':'of goal'}` });
     }
+  });
+  jameyaList().forEach(j => {
+    const next = jameyaNextDue(j);
+    if (!next) return;
+    const late = next < curMonth();
+    const dueNow = next === curMonth();
+    if (late || dueNow) alerts.push({ level: late ? 'danger' : 'warn', ico: '🔄', text: isAr
+      ? `${late ? 'متأخر' : 'مستحق'}: دفعة جمعية ${j.name} لشهر ${monthLabel(next)} — ${fmt(j.monthly)} ${state.settings.currency}`
+      : `${late ? 'Late' : 'Due'}: ${j.name} instalment for ${monthLabel(next)} — ${fmt(j.monthly)} ${state.settings.currency}` });
+  });
+  recurringDueThisMonth().forEach(r => {
+    const late = (Number(r.day) || 1) < dayOfMonth();
+    alerts.push({ level: late ? 'danger' : 'warn', ico: '🔁', text: isAr
+      ? `${late ? 'متأخر' : 'مستحق'}: ${r.name} — ${fmt(r.amount)} ${state.settings.currency} (يوم ${r.day})`
+      : `${late ? 'Late' : 'Due'}: ${r.name} — ${fmt(r.amount)} ${state.settings.currency} (day ${r.day})` });
+  });
+  (state.owedToYou || []).filter(o => !o.returned && o.dueDate && o.remind !== false).forEach(o => {
+    const left = owedRemaining(o);
+    const days = Math.round((new Date(o.dueDate) - new Date(todayStr())) / 86400000);
+    if (days < 0) alerts.push({ level: 'danger', ico: '⏰', text: isAr
+      ? `${o.person} عليه ${fmt(left)} ${state.settings.currency} — فات الميعاد بـ ${Math.abs(days)} يوم`
+      : `${o.person} owes ${fmt(left)} ${state.settings.currency} — ${Math.abs(days)} days past the date` });
+    else if (days <= 3) alerts.push({ level: 'warn', ico: '⏰', text: isAr
+      ? `${o.person} عليه ${fmt(left)} ${state.settings.currency} — الميعاد ${days === 0 ? 'النهاردة' : 'خلال ' + days + ' يوم'}`
+      : `${o.person} owes ${fmt(left)} ${state.settings.currency} — due ${days === 0 ? 'today' : 'in ' + days + ' days'}` });
   });
   const me = monthExpense(0), meLast = monthExpense(1);
   if (meLast > 0 && me > meLast) alerts.push({ level: 'warn', ico: '📉', text: isAr?'صرفك الشهر ده أعلى من الشهر اللي فات':'Spending this month is higher than last month' });
@@ -1022,8 +1263,9 @@ function openAddMoneySheet(prefillSourceId) {
     </div>
     <div class="form-group"><label>${t('date')}</label><input type="date" id="amDate" value="${draft?.date || todayStr()}"></div>
     <div class="form-group"><label>${t('wallet')}</label>
-      <select id="amWallet">${state.wallets.map(w=>`<option value="${w.id}" ${draft?.walletId===w.id?'selected':''}>${w.icon} ${walLabel(w)}</option>`).join('')}</select>
+      <select id="amWallet" onchange="incomeCashChanged()">${state.wallets.map(w=>`<option value="${w.id}" ${draft?.walletId===w.id?'selected':''}>${w.icon} ${walLabel(w)}</option>`).join('')}</select>
     </div>
+    <div id="incomeCashSection"></div>
     <div class="form-group"><label>${t('allocationTitle')}</label>
       <div id="splitRows"></div>
       <button class="btn btn-outline btn-sm" onclick="addSplitRow()">➕ ${state.settings.language==='ar'?'إضافة قسم':'Add envelope'}</button>
@@ -1032,6 +1274,7 @@ function openAddMoneySheet(prefillSourceId) {
     <div class="form-group"><label>${t('note')}</label><textarea id="amNote">${draft?.note || ''}</textarea></div>
     <button class="btn btn-primary" onclick="saveAddMoney()">${t('save')}</button>
   `);
+  incomeCashChanged();
   if (draft && draft.rows && draft.rows.length) {
     draft.rows.forEach(r => {
       addSplitRow();
@@ -1094,6 +1337,39 @@ function updateSplitTotal() {
   if (diff === 0 && total > 0) { box.className = 'split-total ok'; box.textContent = `${t('splitTotal')}: ${fmt(sum)} — ${t('ok')}`; }
   else { box.className = 'split-total bad'; box.textContent = `${t('splitTotal')}: ${fmt(sum)} / ${fmt(total)} — ${t('mustEqualAmount')}`; }
 }
+function incomeCashChanged() {
+  const sel = document.getElementById('amWallet'), sec = document.getElementById('incomeCashSection');
+  if (!sel || !sec) return;
+  if (!isCashWalletId(sel.value)) { sec.innerHTML = ''; window.__incomeDenPick = {}; return; }
+  const ar = isArabic(), cur = state.settings.currency;
+  sec.innerHTML = `<div class="cash-box">
+    <div class="cash-title">💵 ${ar ? 'استلمت الفلوس إزاي؟' : 'How did you receive it?'} <span class="small-note">(${ar ? 'اختياري' : 'optional'})</span></div>
+    <div id="incomeDenRows">${denSteppersHtml(window.__incomeDenPick || {}, 'incomeDenAdj')}</div>
+    <div class="split-total" id="incomeDenSum" style="margin-top:8px;"></div>
+    <div class="small-note" style="margin-top:6px;">${ar ? 'لو حددت الفئات، رصيد الفكة في إدارة الفكة بيتحدّث لوحده.' : 'If you pick the notes, the Cash Manager breakdown updates itself.'}</div>
+  </div>`;
+  incomeDenRefresh();
+}
+function incomeDenAdj(d, delta) {
+  const pick = window.__incomeDenPick || (window.__incomeDenPick = {});
+  const n = Math.max(0, (pick[d] || 0) + delta);
+  if (n > 0) pick[d] = n; else delete pick[d];
+  incomeDenRefresh();
+}
+function incomeDenRefresh() {
+  const rows = document.getElementById('incomeDenRows'); if (!rows) return;
+  rows.innerHTML = denSteppersHtml(window.__incomeDenPick || {}, 'incomeDenAdj');
+  const sum = sumCounts(window.__incomeDenPick || {});
+  const amount = parseFloat((document.getElementById('amAmount') || {}).value) || 0;
+  const el = document.getElementById('incomeDenSum'); if (!el) return;
+  const ar = isArabic(), cur = state.settings.currency;
+  if (!sum) { el.className = 'split-total'; el.textContent = ar ? 'لسه مختارتش فئات' : 'No notes picked yet'; return; }
+  const ok = amount > 0 && Math.abs(sum - amount) <= 0.13;
+  el.className = 'split-total ' + (ok ? 'ok' : 'bad');
+  el.innerHTML = ar ? `اخترت ${fmt(sum)} ${cur}${amount ? ` من ${fmt(amount)} ${cur}` : ''}${ok ? ' ✔' : (amount ? ' — لازم يساووا المبلغ' : '')}`
+                    : `Picked ${fmt(sum)} ${cur}${amount ? ` of ${fmt(amount)} ${cur}` : ''}${ok ? ' ✔' : (amount ? ' — must equal the amount' : '')}`;
+}
+
 function saveAddMoney() {
   const amount = parseFloat(document.getElementById('amAmount').value);
   if (!amount || amount <= 0) { toast(state.settings.language==='ar'?'اكتب مبلغ صحيح':'Enter a valid amount'); return; }
@@ -1109,7 +1385,15 @@ function saveAddMoney() {
     if (amt > 0) { allocations.push({ envelopeId: envId, amount: amt }); sum += amt; }
   });
   if (Math.round((sum - amount) * 100) !== 0) { toast(t('mustEqualAmount')); return; }
-  state.transactions.push({ id: uid(), type: 'income', amount, source, date, walletId, note, allocations, createdAt: Date.now() });
+  const denPick = Object.assign({}, window.__incomeDenPick || {});
+  const denSum = sumCounts(denPick);
+  if (denSum > 0 && Math.abs(denSum - amount) > 0.13) {
+    toast(state.settings.language === 'ar' ? 'مجموع الفئات مش مساوي للمبلغ — عدّلهم أو شيلهم' : 'The picked notes do not add up to the amount — fix or clear them');
+    return;
+  }
+  if (denSum > 0) applyCashMovement(denPick, null, -1); // bills came in
+  state.transactions.push({ id: uid(), type: 'income', amount, source, date, walletId, note, allocations, cashReceived: denSum > 0 ? denPick : null, createdAt: Date.now() });
+  window.__incomeDenPick = {};
   saveState(); closeSheet(); toast(t('savedSuccess')); render();
 }
 
@@ -1297,15 +1581,48 @@ function openMarkBookPaid(id) {
     <div class="sheet-handle"></div>
     <div class="sheet-head"><h3>${b.name}</h3><button class="icon-btn" onclick="closeSheet()">✕</button></div>
     <div class="form-group"><label>${t('amountPaid')}</label><input type="number" id="bkPaid" value="${b.expectedPrice}"></div>
+    <div class="form-group"><label>${t('wallet')}</label>
+      <select id="bkWallet">${state.wallets.map(w=>`<option value="${w.id}" ${(state.wallets.find(x=>x.key==='cash')||state.wallets[0]||{}).id===w.id?'selected':''}>${w.icon} ${walLabel(w)} (${money(walletBalance(w.id))})</option>`).join('')}</select>
+    </div>
     <p class="small-note">${state.settings.language==='ar'?'المستلم':'Received'}: ${money(b.received)}</p>
+    <label class="card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;margin-bottom:12px;">
+      <span><div class="t1" style="font-weight:800;font-size:13.5px;">${state.settings.language==='ar'?'دفعتها من جيبي وهترجع':'Paid from my pocket, will be paid back'}</div>
+      <div class="small-note">${state.settings.language==='ar'?'الفلوس هتخرج من المحفظة دلوقتي، وترجع لما تستلمها':'The money leaves the wallet now and comes back when you collect it'}</div></span>
+      <input type="checkbox" id="bkPayReimb" onchange="toggleReimbBlock('bk')" style="width:20px;height:20px;">
+    </label>
+    <div id="bkReimbBlock" style="display:none;">
+      <div class="form-group"><label>${state.settings.language==='ar'?'هترجع من مين؟':'Who will pay you back?'}</label>
+        <div class="chip-select" id="bkReimbChips">
+          <div class="chip selected" data-p="${state.settings.language==='ar'?'بابا':'Dad'}" onclick="pickReimbChip(this,'bk')">👨 ${state.settings.language==='ar'?'بابا':'Dad'}</div>
+          <div class="chip" data-p="${state.settings.language==='ar'?'ماما':'Mom'}" onclick="pickReimbChip(this,'bk')">👩 ${state.settings.language==='ar'?'ماما':'Mom'}</div>
+          <div class="chip" data-p="__other" onclick="pickReimbChip(this,'bk')">👤 ${state.settings.language==='ar'?'حد تاني':'Someone else'}</div>
+        </div>
+      </div>
+      <div class="form-group" id="bkReimbNameWrap" style="display:none;"><label>${state.settings.language==='ar'?'اسم الشخص':'Person name'}</label><input type="text" id="bkReimbName"></div>
+      <div class="form-group"><label>${state.settings.language==='ar'?'هترجع إمتى؟ (اختياري)':'Back when? (optional)'}</label><input type="date" id="bkReimbDue"></div>
+    </div>
     <button class="btn btn-primary" onclick="confirmBookPaid('${id}')">${t('save')}</button>
   `);
 }
 function confirmBookPaid(id) {
+  const isAr = isArabic(), cur = state.settings.currency;
   const b = state.books.find(x=>x.id===id);
   const paid = parseFloat(document.getElementById('bkPaid').value) || 0;
+  const walletId = (document.getElementById('bkWallet') || {}).value || (state.wallets[0] || {}).id;
+  const reimb = readReimbForm('bk', isAr);
+  if (reimb && reimb.error) { toast(reimb.error); return; }
   b.paid = paid; b.status = paid >= b.expectedPrice ? 'paid' : (paid > 0 ? 'partial' : 'pending');
-  state.transactions.push({ id: uid(), type: 'expense', amount: paid, envelopeId: 'env_books', description: b.name, date: todayStr(), walletId: state.wallets[0]?.id, createdAt: Date.now() });
+  b.walletId = walletId;
+  const txId = uid();
+  state.transactions.push({ id: txId, type: 'expense', amount: paid, envelopeId: 'env_books', description: b.name, date: todayStr(), walletId: walletId, bookId: b.id, createdAt: Date.now() });
+  if (reimb && paid > 0) {
+    pushReimbursableReceivable({
+      person: reimb.person, amount: paid, date: todayStr(), dueDate: reimb.dueDate,
+      sourceType: 'book', sourceId: b.id, sourceName: b.name, linkedTxId: txId, walletId: walletId,
+      note: (isAr ? 'كتاب ' : 'Book ') + b.name,
+    });
+  }
+  saveState();
   const diff = Math.round((b.received - paid) * 100) / 100;
   closeSheet();
   if (diff > 0) {
@@ -1322,10 +1639,11 @@ function confirmBookPaid(id) {
   } else { saveState(); toast(t('savedSuccess')); render(); }
 }
 function resolveBookDiff(id, diff, choice) {
+  const b = state.books.find(x=>x.id===id) || {};
   if (choice === 'personal') {
     state.transactions.push({ id: uid(), type: 'envelopeTransfer', amount: diff, fromEnvelopeId: 'env_books', toEnvelopeId: 'env_personal', date: todayStr(), createdAt: Date.now() });
   } else if (choice === 'returned') {
-    state.transactions.push({ id: uid(), type: 'expense', amount: diff, envelopeId: 'env_books', description: t('returned'), date: todayStr(), walletId: state.wallets[0]?.id, createdAt: Date.now() });
+    state.transactions.push({ id: uid(), type: 'expense', amount: diff, envelopeId: 'env_books', description: t('returned'), date: todayStr(), walletId: b.walletId || cashWalletId() || state.wallets[0]?.id, createdAt: Date.now() });
   }
   saveState(); closeSheet(); toast(t('savedSuccess')); render();
 }
@@ -1358,7 +1676,7 @@ function lessonCardHtml(l) {
     </div>
     <div class="small-note">${t('lessonPrice')}: ${money(l.price)}</div>
     <div class="btn-row" style="margin-top:10px;">
-      ${l.status!=='paid' ? `<button class="btn btn-outline btn-sm" onclick="markLessonPaid('${l.id}')">✅ ${t('markPaid')}</button>` : ''}
+      ${l.status!=='paid' ? `<button class="btn btn-outline btn-sm" onclick="openLessonPaySheet('${l.id}')">✅ ${t('markPaid')}</button>` : ''}
       <button class="btn btn-danger btn-sm" onclick="deleteLesson('${l.id}')">🗑️</button>
     </div>
   </div>`;
@@ -1385,10 +1703,99 @@ function saveLesson() {
   state.lessons.push({ id: uid(), subject, teacher, price, date, status: 'unpaid', notes, createdAt: Date.now() });
   saveState(); closeSheet(); toast(t('savedSuccess')); render();
 }
-function markLessonPaid(id) {
-  const l = state.lessons.find(x=>x.id===id); l.status = 'paid';
-  state.transactions.push({ id: uid(), type: 'expense', amount: l.price, envelopeId: 'env_lessons', description: l.subject, date: todayStr(), walletId: state.wallets[0]?.id, createdAt: Date.now() });
-  saveState(); toast(t('savedSuccess')); render();
+/* ---- Paying a lesson: which wallet paid, and did it come out of my own pocket? ---- */
+function openLessonPaySheet(id) {
+  const isAr = isArabic(), cur = state.settings.currency;
+  const l = state.lessons.find(x=>x.id===id); if (!l) return;
+  const cashWal = state.wallets.find(w => w.key === 'cash' || w.id === 'wal_cash') || state.wallets[0];
+  openSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-head"><h3>✅ ${t('markPaid')} — ${escAttr(l.subject)}</h3><button class="icon-btn" onclick="closeSheet()">✕</button></div>
+    <div class="form-group"><label>${t('amount')}</label><input type="number" inputmode="decimal" id="lsPayAmount" value="${Number(l.price)||0}"></div>
+    <div class="form-group"><label>${t('date')}</label><input type="date" id="lsPayDate" value="${todayStr()}"></div>
+    <div class="form-group"><label>${t('wallet')}</label>
+      <select id="lsPayWallet">${state.wallets.map(w=>`<option value="${w.id}" ${cashWal && w.id===cashWal.id?'selected':''}>${w.icon} ${walLabel(w)} (${money(walletBalance(w.id))})</option>`).join('')}</select>
+    </div>
+    <label class="card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;margin-bottom:12px;">
+      <span><div class="t1" style="font-weight:800;font-size:13.5px;">${isAr?'دفعتها من جيبي وهترجع':'Paid from my pocket, will be paid back'}</div>
+      <div class="small-note">${isAr?'الفلوس هتخرج من المحفظة دلوقتي، وترجع لما تستلمها من اللي دفعها':'The money leaves the wallet now and comes back when you collect it'}</div></span>
+      <input type="checkbox" id="lsPayReimb" onchange="toggleReimbBlock('ls')" style="width:20px;height:20px;">
+    </label>
+    <div id="lsReimbBlock" style="display:none;">
+      <div class="form-group"><label>${isAr?'هترجع من مين؟':'Who will pay you back?'}</label>
+        <div class="chip-select" id="lsReimbChips">
+          <div class="chip selected" data-p="${isAr?'بابا':'Dad'}" onclick="pickReimbChip(this,'ls')">👨 ${isAr?'بابا':'Dad'}</div>
+          <div class="chip" data-p="${isAr?'ماما':'Mom'}" onclick="pickReimbChip(this,'ls')">👩 ${isAr?'ماما':'Mom'}</div>
+          <div class="chip" data-p="__other" onclick="pickReimbChip(this,'ls')">👤 ${isAr?'حد تاني':'Someone else'}</div>
+        </div>
+      </div>
+      <div class="form-group" id="lsReimbNameWrap" style="display:none;"><label>${isAr?'اسم الشخص':'Person name'}</label><input type="text" id="lsReimbName"></div>
+      <div class="form-group"><label>${isAr?'هترجع إمتى؟ (اختياري)':'Back when? (optional)'}</label><input type="date" id="lsReimbDue"></div>
+    </div>
+    <button class="btn btn-primary" onclick="saveLessonPay('${l.id}')">${t('save')}</button>
+  `);
+}
+function toggleReimbBlock(prefix) {
+  const cb = document.getElementById(prefix + 'PayReimb');
+  const blk = document.getElementById(prefix + 'ReimbBlock');
+  if (cb && blk) blk.style.display = cb.checked ? 'block' : 'none';
+}
+function pickReimbChip(el, prefix) {
+  const box = el.parentElement;
+  if (box) box.querySelectorAll('.chip').forEach(c => c.classList.remove('selected'));
+  el.classList.add('selected');
+  const nameWrap = document.getElementById(prefix + 'ReimbNameWrap');
+  if (nameWrap) nameWrap.style.display = el.dataset.p === '__other' ? 'block' : 'none';
+}
+// Reads the reimbursement block of the lesson/book pay sheet.
+// Returns null when the switch is off, {error:...} when a name is missing, or {person, dueDate}.
+function readReimbForm(prefix, isAr) {
+  const cb = document.getElementById(prefix + 'PayReimb');
+  if (!cb || !cb.checked) return null;
+  const chip = document.querySelector('#' + prefix + 'ReimbChips .chip.selected');
+  let person = chip ? chip.dataset.p : '';
+  if (person === '__other') person = (document.getElementById(prefix + 'ReimbName') || {}).value || '';
+  person = String(person || '').trim();
+  if (!person) return { error: isAr ? 'اكتب اسم الشخص اللي هيرجع الفلوس' : 'Enter who will pay you back' };
+  const dueDate = (document.getElementById(prefix + 'ReimbDue') || {}).value || null;
+  return { person: person, dueDate: dueDate };
+}
+function pushReimbursableReceivable(opts) {
+  state.owedToYou = state.owedToYou || [];
+  const rec = {
+    id: uid(), person: opts.person, amount: opts.amount, date: opts.date,
+    note: opts.note || '', dueDate: opts.dueDate || null, remind: !!opts.dueDate,
+    paidAmount: 0, returned: false, payments: [],
+    sourceType: opts.sourceType || null, sourceId: opts.sourceId || null,
+    sourceName: opts.sourceName || '', linkedTxId: opts.linkedTxId || null,
+    walletId: opts.walletId || null,
+  };
+  state.owedToYou.push(rec);
+  return rec;
+}
+function saveLessonPay(id) {
+  const isAr = isArabic(), cur = state.settings.currency;
+  const l = state.lessons.find(x=>x.id===id); if (!l) return;
+  const amount = parseFloat((document.getElementById('lsPayAmount') || {}).value);
+  const date = (document.getElementById('lsPayDate') || {}).value || todayStr();
+  const walletId = (document.getElementById('lsPayWallet') || {}).value || (state.wallets[0] || {}).id;
+  if (!(amount > 0)) { toast(isAr ? 'اكتب مبلغ صحيح' : 'Enter a valid amount'); return; }
+  const reimb = readReimbForm('ls', isAr);
+  if (reimb && reimb.error) { toast(reimb.error); return; }
+  const txId = uid();
+  state.transactions.push({ id: txId, type: 'expense', amount: amount, envelopeId: 'env_lessons', description: l.subject, date: date, walletId: walletId, lessonId: l.id, createdAt: Date.now() });
+  l.status = 'paid'; l.paidAmount = amount; l.paidDate = date; l.walletId = walletId;
+  if (reimb) {
+    pushReimbursableReceivable({
+      person: reimb.person, amount: amount, date: date, dueDate: reimb.dueDate,
+      sourceType: 'lesson', sourceId: l.id, sourceName: l.subject, linkedTxId: txId, walletId: walletId,
+      note: (isAr ? 'درس ' : 'Lesson ') + l.subject,
+    });
+  }
+  saveState(); closeSheet(); render();
+  toast(reimb
+    ? (isAr ? `اتسجل الدفع، و${reimb.person} عليه ${fmt(amount)} ${cur}` : `Paid, and ${reimb.person} owes you ${fmt(amount)} ${cur}`)
+    : t('savedSuccess'));
 }
 function deleteLesson(id) { state.lessons = state.lessons.filter(l=>l.id!==id); saveState(); toast(t('deletedSuccess')); render(); }
 
@@ -1450,6 +1857,7 @@ function goalCardHtml(g) {
     <div class="small-note" style="margin-top:8px;">${fmt(g.current)} ${t('of')} ${fmt(g.target)} ${state.settings.currency}${g.deadline? ' · '+g.deadline:''}</div>
     <div class="btn-row" style="margin-top:10px;">
       <button class="btn btn-outline btn-sm" onclick="openAddToGoalSheet('${g.id}')">💾 ${t('addToGoal')}</button>
+      ${Number(g.current) > 0 ? `<button class="btn btn-outline btn-sm" onclick="openGoalWithdrawSheet('${g.id}')">↩️ ${isArabic() ? 'سحب' : 'Take out'}</button>` : ''}
       <button class="btn btn-danger btn-sm" onclick="deleteGoal('${g.id}')">🗑️</button>
     </div>
   </div>`;
@@ -1461,6 +1869,9 @@ function openAddGoalSheet() {
     <div class="form-group"><label>${t('goalName')}</label><input type="text" id="glName"></div>
     <div class="form-group"><label>${t('target')}</label><input type="number" id="glTarget"></div>
     <div class="form-group"><label>${t('current')}</label><input type="number" id="glCurrent" value="0"></div>
+    <div class="form-group"><label>${t('wallet')}</label>
+      <select id="glWallet">${state.wallets.map(w=>`<option value="${w.id}" ${(cashWalletId()||'')===w.id?'selected':''}>${w.icon} ${walLabel(w)} (${money(walletBalance(w.id))})</option>`).join('')}</select>
+    </div>
     <div class="form-group"><label>${t('deadline')}</label><input type="date" id="glDeadline"></div>
     <div class="form-group"><label>${t('priority')}</label>
       <div class="chip-select">
@@ -1473,35 +1884,88 @@ function openAddGoalSheet() {
   `);
 }
 function saveGoal() {
+  const isAr = isArabic();
   const name = document.getElementById('glName').value.trim();
   const target = parseFloat(document.getElementById('glTarget').value) || 0;
   const current = parseFloat(document.getElementById('glCurrent').value) || 0;
   const deadline = document.getElementById('glDeadline').value;
   const priority = document.querySelector('#sheet .chip.selected')?.dataset.p || 'low';
+  const walletId = (document.getElementById('glWallet') || {}).value || cashWalletId() || (state.wallets[0] || {}).id;
   if (!name || target <= 0) { toast(state.settings.language==='ar'?'اكتب اسم وهدف صحيح':'Enter a name and valid target'); return; }
-  state.savingsGoals.push({ id: uid(), name, target, current, deadline, priority, createdAt: Date.now() });
+  const goalId = uid();
+  state.savingsGoals.push({ id: goalId, name, target, current, deadline, priority, walletId: walletId, createdAt: Date.now() });
+  // Money already put aside when the goal is created still has to leave a wallet.
+  if (current > 0) {
+    state.transactions.push({ id: uid(), type: 'expense', amount: current, envelopeId: 'env_savings', description: '🎯 ' + name, date: todayStr(), walletId: walletId, goalId: goalId, createdAt: Date.now() });
+    state.transactions.push({ id: uid(), type: 'goalSave', amount: current, goalId: goalId, walletId: walletId, date: todayStr(), createdAt: Date.now() });
+  }
   saveState(); closeSheet(); toast(t('savedSuccess')); render();
 }
 function openAddToGoalSheet(id) {
+  const g = state.savingsGoals.find(x=>x.id===id) || {};
+  const isAr = isArabic();
   openSheet(`
     <div class="sheet-handle"></div>
     <div class="sheet-head"><h3>${t('addToGoal')}</h3><button class="icon-btn" onclick="closeSheet()">✕</button></div>
     <div class="form-group"><label>${t('amount')}</label><input type="number" id="glAddAmount"></div>
+    <div class="form-group"><label>${t('wallet')}</label>
+      <select id="glAddWallet">${state.wallets.map(w=>`<option value="${w.id}" ${(g.walletId && g.walletId===w.id) || (!g.walletId && (cashWalletId()||'')===w.id) ?'selected':''}>${w.icon} ${walLabel(w)} (${money(walletBalance(w.id))})</option>`).join('')}</select>
+    </div>
+    <p class="small-note" style="margin-bottom:10px;">${isAr?'المبلغ هيتخصم من المحفظة دي ويروح للتوفير.':'The amount leaves this wallet and goes into the goal.'}</p>
     <button class="btn btn-primary" onclick="saveAddToGoal('${id}')">${t('save')}</button>
   `);
 }
 function saveAddToGoal(id) {
+  const isAr = isArabic(), cur = state.settings.currency;
   const amount = parseFloat(document.getElementById('glAddAmount').value);
+  const g = state.savingsGoals.find(x=>x.id===id); if (!g) return;
+  const walletId = (document.getElementById('glAddWallet') || {}).value || cashWalletId() || (state.wallets[0] || {}).id;
   if (!amount || amount <= 0) { toast(state.settings.language==='ar'?'اكتب مبلغ صحيح':'Enter a valid amount'); return; }
-  recalcEnvelopeBalances();
-  const savingsEnv = getEnvelope('env_savings');
-  if (savingsEnv.balance < amount) { toast(t('notEnoughBalance')); return; }
-  const g = state.savingsGoals.find(x=>x.id===id); g.current += amount;
-  state.transactions.push({ id: uid(), type: 'expense', amount, envelopeId: 'env_savings', description: `🎯 ${g.name}`, date: todayStr(), createdAt: Date.now() });
-  state.transactions.push({ id: uid(), type: 'goalSave', amount, goalId: id, date: todayStr(), createdAt: Date.now() });
+  const bal = walletBalance(walletId);
+  if (amount > bal + 0.13) {
+    if (!confirm(isAr ? `المحفظة فيها ${fmt(bal)} ${cur} بس. تسجل التوفير برضه؟` : `That wallet only has ${fmt(bal)} ${cur}. Record it anyway?`)) return;
+  }
+  g.current += amount;
+  state.transactions.push({ id: uid(), type: 'expense', amount, envelopeId: 'env_savings', description: `🎯 ${g.name}`, date: todayStr(), walletId: walletId, goalId: id, createdAt: Date.now() });
+  state.transactions.push({ id: uid(), type: 'goalSave', amount, goalId: id, walletId: walletId, date: todayStr(), createdAt: Date.now() });
   saveState(); closeSheet(); toast(t('savedSuccess')); render();
 }
-function deleteGoal(id) { state.savingsGoals = state.savingsGoals.filter(g=>g.id!==id); saveState(); toast(t('deletedSuccess')); render(); }
+function openGoalWithdrawSheet(id) {
+  const isAr = isArabic(), cur = state.settings.currency;
+  const g = state.savingsGoals.find(x=>x.id===id); if (!g) return;
+  openSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-head"><h3>${isAr ? 'سحب من الهدف' : 'Take out of the goal'} — ${escAttr(g.name)}</h3><button class="icon-btn" onclick="closeSheet()">✕</button></div>
+    <p class="small-note" style="margin-bottom:10px;">${isAr ? `فيه ${fmt(g.current)} ${cur} في الهدف. اللي هتسحبه هيرجع للمحفظة، ومش دخل.` : `${fmt(g.current)} ${cur} is in the goal. What you take out goes back to the wallet, not income.`}</p>
+    <div class="form-group"><label>${t('amount')}</label><input type="number" inputmode="decimal" id="glOutAmount" value="${Number(g.current)||0}"></div>
+    <div class="form-group"><label>${t('wallet')}</label>
+      <select id="glOutWallet">${state.wallets.map(w=>`<option value="${w.id}" ${(g.walletId && g.walletId===w.id) || (!g.walletId && (cashWalletId()||'')===w.id) ?'selected':''}>${w.icon} ${walLabel(w)}</option>`).join('')}</select>
+    </div>
+    <button class="btn btn-primary" onclick="saveGoalWithdraw('${id}')">${t('save')}</button>
+  `);
+}
+function saveGoalWithdraw(id) {
+  const isAr = isArabic(), cur = state.settings.currency;
+  const g = state.savingsGoals.find(x=>x.id===id); if (!g) return;
+  const amount = parseFloat((document.getElementById('glOutAmount') || {}).value);
+  const walletId = (document.getElementById('glOutWallet') || {}).value || cashWalletId() || (state.wallets[0] || {}).id;
+  if (!amount || amount <= 0) { toast(isAr ? 'اكتب مبلغ صحيح' : 'Enter a valid amount'); return; }
+  if (amount > Number(g.current) + 0.13) { toast(isAr ? 'أكتر من اللي في الهدف' : 'More than the goal holds'); return; }
+  g.current = Math.round((Number(g.current) - amount) * 100) / 100;
+  state.transactions.push({ id: uid(), type: 'goalWithdraw', amount: amount, goalId: id, walletId: walletId, description: '🎯 ' + g.name, date: todayStr(), createdAt: Date.now() });
+  saveState(); closeSheet(); toast(isAr ? `رجعت ${fmt(amount)} ${cur} للمحفظة` : `${fmt(amount)} ${cur} back in the wallet`); render();
+}
+function deleteGoal(id) {
+  const isAr = isArabic(), cur = state.settings.currency;
+  const g = state.savingsGoals.find(x=>x.id===id);
+  if (g && Number(g.current) > 0) {
+    if (confirm(isAr ? `الهدف فيه ${fmt(g.current)} ${cur}. ترجّعهم للمحفظة قبل الحذف؟` : `The goal holds ${fmt(g.current)} ${cur}. Return it to a wallet before deleting?`)) {
+      state.transactions.push({ id: uid(), type: 'goalWithdraw', amount: Number(g.current), goalId: id, walletId: g.walletId || cashWalletId() || (state.wallets[0] || {}).id, description: '🎯 ' + g.name, date: todayStr(), createdAt: Date.now() });
+    }
+  }
+  state.savingsGoals = state.savingsGoals.filter(x=>x.id!==id);
+  saveState(); toast(t('deletedSuccess')); render();
+}
 
 /* ============================== PLANNED EXPENSES ============================== */
 function renderPlanned() {
@@ -1663,8 +2127,9 @@ function renderHistory() {
   `;
 }
 function txRowHtmlEditable(tr) {
-  const sign = tr.type === 'income' ? 'pos' : (tr.type === 'expense' || tr.type === 'goalSave') ? 'neg' : 'neu';
-  const amt = (tr.type === 'income') ? `+${fmt(tr.amount)}` : (tr.type === 'expense' || tr.type === 'goalSave') ? `-${fmt(tr.amount)}` : fmt(tr.amount);
+  const isReimb = (tr.type === 'reimbursement' || tr.type === 'goalWithdraw');
+  const sign = isReimb ? 'neu' : tr.type === 'income' ? 'pos' : (tr.type === 'expense' || tr.type === 'goalSave') ? 'neg' : 'neu';
+  const amt = isReimb ? `+${fmt(tr.amount)}` : (tr.type === 'income') ? `+${fmt(tr.amount)}` : (tr.type === 'expense' || tr.type === 'goalSave') ? `-${fmt(tr.amount)}` : fmt(tr.amount);
   return `
   <div class="list-row" onclick="openTxDetail('${tr.id}')" style="cursor:pointer;">
     <div class="ico-badge">${txIcon(tr)}</div>
@@ -2216,6 +2681,10 @@ function renderMore() {
     { ic: '💵', lb: t('cashManager'), fn: "nav('cashManager')" },
     { ic: '🚍', lb: t('transportRoutes'), fn: "nav('transportRoutes')" },
     { ic: '📊', lb: t('transportReport'), fn: "nav('transportReport')" },
+    { ic: '📊', lb: state.settings.language==='ar'?'الميزانيات (تنبيه 80%)':'Budgets (80% alert)', fn: "nav('budgets')" },
+    { ic: '🔁', lb: state.settings.language==='ar'?'المصاريف المتكررة':'Recurring expenses', fn: "nav('recurring')" },
+    { ic: '📄', lb: state.settings.language==='ar'?'تقرير الشهر':'Monthly report', fn: "nav('monthlyReport')" },
+    { ic: '🔄', lb: state.settings.language==='ar'?'الجمعيات':'Savings circles', fn: "nav('jameya')" },
     { ic: '🤝', lb: t('owedToYou'), fn: "nav('owedToYou')" },
     { ic: '📅', lb: t('upcomingMoney'), fn: "nav('upcoming')" },
     { ic: '📚', lb: t('books_title'), fn: "nav('books')" },
@@ -2275,11 +2744,14 @@ function renderSettings() {
     <div class="card">
       <div class="settings-row" style="cursor:pointer;" onclick="switchProfile()"><div class="st">👤 ${state.settings.language==='ar'?'تسجيل الخروج':'Sign out'}</div><div class="amt neu">›</div></div>
       ${window.__userEmail ? `<div class="settings-row"><div class="st">📧 ${window.__userEmail}</div></div>` : ''}
+      <div class="settings-row"><div><div class="st">${state.settings.language==='ar'?'المزامنة':'Sync'}</div><div class="ss">${window.__syncError
+        ? (state.settings.language==='ar'?'آخر حفظ فشل، هيحاول تاني لوحده':'الحفظ اخر مرة مش مزبوط')
+        : (state.settings.language==='ar'?'كل حاجة متزامنة':'الكل متزامن')}</div></div><div class="amt neu">${window.__syncError ? '⚠️' : '✅'}</div></div>
       ${googleLinkRowHtml()}
       <div class="settings-row" style="cursor:pointer;" onclick="resetApp()"><div class="st" style="color:var(--bad);">${t('resetApp')}</div></div>
     </div>
     <p class="small-note" style="text-align:center; margin-top:6px;">🔒 ${t('offlineNote')}</p>
-    <p class="small-note" style="text-align:center;">${t('appName')} · v1.0</p>
+    <p class="small-note" style="text-align:center;">${t('appName')} · v1.4</p>
   `;
 }
 function setSetting(key, val) { state.settings[key] = val; saveState(); render(); }
@@ -2342,6 +2814,1070 @@ function resetApp() {
   saveState(); nav('dashboard');
 }
 
+
+
+/* ---- monthly transport subscription (the 500 car) ----
+   Kept out of the daily spending rate and shown on its own analytics line, so one
+   big monthly payment does not make every day look like overspending. */
+function openTransportSubSheet() {
+  const ar = isArabic();
+  window.__cashPaid = {}; window.__cashChange = {}; window.__cashChangeManual = false; window.__cashSkip = false;
+  openSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-head"><h3>🎫 ${ar ? 'اشتراك مواصلات شهري' : 'Monthly transport subscription'}</h3><button class="icon-btn" onclick="closeSheet()">✕</button></div>
+    <p class="small-note" style="margin-bottom:10px;">${ar ? 'ده بيتسجل كمصروف مواصلات بس منفصل عن صرفك اليومي في التحليلات، عشان ما يلخبطش متوسط الصرف.' : 'Recorded as transport spending, but kept apart from daily spending in analytics so it does not skew the daily average.'}</p>
+    <div class="form-group"><label>${t('amount')}</label><input type="number" inputmode="decimal" id="subAmount" placeholder="500" oninput="cashSectionRefresh()"></div>
+    <div class="form-group"><label>${t('description')}</label><input type="text" id="subDesc" value="${ar ? 'اشتراك مواصلات شهري' : 'Monthly transport subscription'}"></div>
+    <div class="form-group"><label>${t('date')}</label><input type="date" id="subDate" value="${todayStr()}"></div>
+    <div class="form-group"><label>${t('wallet')}</label>
+      <select id="exWallet" onchange="cashWalletChanged()">${state.wallets.map(w => `<option value="${w.id}">${w.icon} ${walLabel(w)}</option>`).join('')}</select></div>
+    <div id="cashSection"></div>
+    <button class="btn btn-primary" onclick="saveTransportSub()">${t('save')}</button>
+  `);
+  cashWalletChanged();
+}
+function saveTransportSub() {
+  const ar = isArabic();
+  const amount = parseFloat((document.getElementById('subAmount') || {}).value);
+  if (!(amount > 0)) { toast(ar ? 'اكتب مبلغ صحيح' : 'Enter a valid amount'); return; }
+  const walletId = (document.getElementById('exWallet') || {}).value;
+  const date = (document.getElementById('subDate') || {}).value || todayStr();
+  const description = ((document.getElementById('subDesc') || {}).value || '').trim() || (ar ? 'اشتراك مواصلات شهري' : 'Monthly transport subscription');
+  let cashInfo = null;
+  if (isCashWalletId(walletId)) {
+    if (!cashGate(amount, saveTransportSub)) return;
+    const v = cashValidateAndBuild(amount);
+    if (v.error) { toast(v.error); return; }
+    cashInfo = v;
+  }
+  const envelopeId = transportEnvId();
+  if (!envelopeId) { toast(ar ? 'مفيش قسم مواصلات' : 'No transport envelope'); return; }
+  const cashFields = (cashInfo && cashInfo.paid) ? { cashPaid: cashInfo.paid, cashChange: cashInfo.change } : {};
+  if (cashFields.cashPaid) applyCashMovement(cashFields.cashPaid, cashFields.cashChange, +1);
+  state.transactions.push(Object.assign({
+    id: uid(), type: 'expense', amount: amount, envelopeId: envelopeId, date: date, walletId: walletId,
+    description: description, transportSub: true, createdAt: Date.now(),
+  }, cashFields));
+  saveState(); closeSheet(); render(); toast(ar ? 'اتسجل الاشتراك' : 'Subscription recorded');
+}
+
+
+function cashWalletId() { const w = state.wallets.find(x => x.key === 'cash' || x.id === 'wal_cash'); return w ? w.id : null; }
+function cashReconcileHtml() {
+  const ar = isArabic(), cur = state.settings.currency;
+  const id = cashWalletId();
+  if (!id) return '';
+  const walletBal = walletBalance(id);
+  const denomTotal = cashTotal();
+  const diff = Math.round((denomTotal - walletBal) * 100) / 100;
+  return `<div class="card" style="margin-bottom:12px;">
+    <div class="list-row"><div class="mid"><div class="t1">${ar ? 'رصيد محفظة الكاش' : 'Cash wallet balance'}</div>
+      <div class="t2">${ar ? 'من العمليات المسجلة' : 'from recorded transactions'}</div></div>
+      <div class="amt neu">${fmt(walletBal)} ${cur}</div></div>
+    <div class="list-row"><div class="mid"><div class="t1">${ar ? 'مجموع الفئات اللي معاك' : 'Bills and coins you hold'}</div>
+      <div class="t2">${ar ? 'من إدارة الفكة' : 'from the cash manager'}</div></div>
+      <div class="amt neu">${fmt(denomTotal)} ${cur}</div></div>
+    ${Math.abs(diff) > 0.13 ? `<div class="split-total bad" style="margin-top:6px;">${ar ? 'في فرق' : 'Difference'}: ${fmt(Math.abs(diff))} ${cur}</div>
+      <button class="btn btn-outline btn-sm" style="width:100%; margin-top:8px;" onclick="reconcileCash()">${ar ? 'خلي الفئات تساوي رصيد المحفظة' : 'Match bills to the wallet balance'}</button>` : `<div class="split-total ok" style="margin-top:6px;">${ar ? 'مظبوط ✔' : 'Matches ✔'}</div>`}
+  </div>`;
+}
+function reconcileCash() {
+  const id = cashWalletId(); if (!id) return;
+  const bal = Math.max(0, walletBalance(id));
+  state.cashDenominations = [];
+  const counts = greedyChange(bal);
+  Object.keys(counts).forEach(function (d) { setDenCount(Number(d), counts[d]); });
+  saveState(); render();
+  toast(isArabic() ? 'اتظبطت الفئات على رصيد المحفظة' : 'Bills set to match the wallet balance');
+}
+
+
+
+/* ---- receivables: repayment (full or partial) and reminders ---- */
+function addDaysStr(n) { const d = new Date(); d.setDate(d.getDate() + n); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function openOwedRepaySheet(id) {
+  const isAr = isArabic(), cur = state.settings.currency;
+  const o = (state.owedToYou || []).find(x => x.id === id); if (!o) return;
+  const left = owedRemaining(o);
+  openSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-head"><h3>🤝 ${isAr ? 'استلمت من ' : 'Received from '}${escAttr(o.person)}</h3><button class="icon-btn" onclick="closeSheet()">✕</button></div>
+    <p class="small-note" style="margin-bottom:10px;">${isAr ? `المتبقي عليه ${fmt(left)} ${cur}. لو استلمت جزء بس، اكتبه وهيفضل الباقي مسجل.` : `${fmt(left)} ${cur} still owed. If you got part of it, enter that and the rest stays tracked.`}</p>
+    <div class="form-group"><label>${isAr ? 'المبلغ اللي استلمته' : 'Amount received'}</label><input type="number" inputmode="decimal" id="owPay" value="${left}"></div>
+    <div class="form-group"><label>${t('date')}</label><input type="date" id="owPayDate" value="${todayStr()}"></div>
+    <div class="form-group"><label>${isAr ? 'دخلت على أنهي محفظة؟' : 'Which wallet got it?'}</label>
+      <select id="owPayWallet">${state.wallets.map(w=>`<option value="${w.id}" ${(o.walletId && w.id===o.walletId) ? 'selected' : ''}>${w.icon} ${walLabel(w)}</option>`).join('')}</select>
+    </div>
+    <p class="small-note" style="margin-bottom:10px;">${isAr ? 'المبلغ هيرجع للمحفظة كاسترداد، مش دخل جديد.' : 'The money goes back into the wallet as a refund, not as new income.'}</p>
+    <button class="btn btn-primary" onclick="saveOwedRepay('${o.id}')">${t('save')}</button>
+  `);
+}
+function saveOwedRepay(id) {
+  const isAr = isArabic(), cur = state.settings.currency;
+  const o = (state.owedToYou || []).find(x => x.id === id); if (!o) return;
+  const left = owedRemaining(o);
+  const got = parseFloat((document.getElementById('owPay') || {}).value);
+  const date = (document.getElementById('owPayDate') || {}).value || todayStr();
+  if (!(got > 0)) { toast(isAr ? 'اكتب مبلغ صحيح' : 'Enter a valid amount'); return; }
+  if (got > left + 0.13) { toast(isAr ? 'أكتر من المتبقي عليه' : 'More than what is left'); return; }
+  const walletId = (document.getElementById('owPayWallet') || {}).value || o.walletId || (state.wallets[0] || {}).id;
+  o.paidAmount = (Number(o.paidAmount) || 0) + got;
+  o.payments = (o.payments || []).concat([{ amount: got, date: date }]);
+  o.walletId = walletId;
+  if (o.paidAmount >= (Number(o.amount) || 0) - 0.13) { o.returned = true; o.returnedDate = date; }
+  // The cash actually arrives now: credit the wallet with a refund-type movement so the balance
+  // matches what is in his hand, without inflating income.
+  state.transactions.push({
+    id: uid(), type: 'reimbursement', amount: got, walletId: walletId, receivableId: o.id,
+    person: o.person, sourceName: o.sourceName || '', description: o.note || '',
+    date: date, createdAt: Date.now(),
+  });
+  saveState(); closeSheet(); render();
+  toast(isAr ? `اتسجل استلام ${fmt(got)} ${cur}` : `Recorded ${fmt(got)} ${cur}`);
+}
+
+
+/* ============================== Per-category budgets ============================== */
+function budgetRows() {
+  return state.envelopes.map(e => {
+    const budget = Number(e.budget) || 0;
+    const spent = envelopeSpent(e.id);
+    const pct = budget > 0 ? Math.round((spent / budget) * 100) : 0;
+    return { e, budget, spent, pct, left: budget - spent };
+  });
+}
+function renderBudgets() {
+  const ar = isArabic(), cur = state.settings.currency;
+  const rows = budgetRows();
+  const withBudget = rows.filter(r => r.budget > 0);
+  const totalBudget = withBudget.reduce((a, r) => a + r.budget, 0);
+  const totalSpent = withBudget.reduce((a, r) => a + r.spent, 0);
+  const over = withBudget.filter(r => r.pct >= 100);
+  const near = withBudget.filter(r => r.pct >= 80 && r.pct < 100);
+  return `
+  <div class="card">
+    <p class="small-note" style="margin-bottom:10px;">${ar
+      ? 'حدد لكل قسم ميزانية شهرية. التطبيق ينبهك عند 80% (وقبل ما تخلص)، ويقولك لو معدلك الحالي هيعديها آخر الشهر.'
+      : 'Set a monthly budget per category. You get an alert at 80%, another if you go over, and a warning when your pace will overshoot by month end.'}</p>
+    <div class="month-row">
+      <div class="month-card"><div class="v">${fmt(totalBudget)}</div><div class="l">${ar ? 'إجمالي الميزانيات' : 'total budget'}</div></div>
+      <div class="month-card"><div class="v">${fmt(totalSpent)}</div><div class="l">${ar ? 'مصروف' : 'spent'}</div></div>
+      <div class="month-card"><div class="v">${totalBudget > 0 ? Math.round((totalSpent / totalBudget) * 100) : 0}%</div><div class="l">${ar ? 'من الإجمالي' : 'of total'}</div></div>
+    </div>
+    ${over.length ? `<div class="split-total bad">${ar ? 'عدّيت الميزانية في' : 'Over budget in'}: ${over.map(r => envLabel(r.e)).join(' · ')}</div>` : ''}
+    ${near.length ? `<div class="split-total bad" style="margin-top:6px; background:rgba(232,163,61,.12);">${ar ? 'قربت من الحد (80%) في' : 'Near the limit (80%) in'}: ${near.map(r => envLabel(r.e)).join(' · ')}</div>` : ''}
+  </div>
+  ${rows.map(r => `
+    <div class="card" style="margin-bottom:10px;">
+      <div class="list-row" style="cursor:pointer;" onclick="openEditBudgetSheet('${r.e.id}')">
+        <div class="ico-badge">${r.e.icon}</div>
+        <div class="mid"><div class="t1">${envLabel(r.e)}</div>
+          <div class="t2">${r.budget > 0 ? `${fmt(r.spent)} / ${fmt(r.budget)} ${cur} · ${r.left >= 0 ? (ar ? 'باقي ' : 'left ') + fmt(r.left) : (ar ? 'زيادة ' : 'over ') + fmt(-r.left)}` : (ar ? 'مفيش ميزانية — اضغط تحدد' : 'no budget yet — tap to set')}</div></div>
+        <div class="amt ${r.pct >= 100 ? 'neg' : r.pct >= 80 ? 'neu' : 'pos'}">${r.budget > 0 ? r.pct + '%' : '—'}</div>
+      </div>
+      ${r.budget > 0 ? `<div class="progress-track" style="margin-top:8px;"><div class="progress-fill" style="width:${Math.min(100, r.pct)}%; background:${r.pct >= 100 ? 'var(--bad)' : r.pct >= 80 ? 'var(--accent)' : 'var(--primary-2)'}"></div></div>` : ''}
+    </div>`).join('')}
+  `;
+}
+// Fire a one-off 80% notification per category per month (browser notification).
+function checkBudgetCrossings() {
+  if (!notificationsEnabled()) return;
+  const ar = isArabic(), cm = curMonth();
+  budgetRows().filter(r => r.budget > 0 && r.pct >= 80).forEach(r => {
+    const key = 'flosy_budget80_' + cm + '_' + r.e.id;
+    try {
+      if (localStorage.getItem(key)) return;
+      localStorage.setItem(key, '1');
+      new Notification(t('appName'), {
+        body: ar ? `${envLabel(r.e)}: وصلت ${r.pct}% من الميزانية (${fmt(r.spent)} من ${fmt(r.budget)})`
+                 : `${envLabel(r.e)}: ${r.pct}% of budget used (${fmt(r.spent)} of ${fmt(r.budget)})`,
+      });
+    } catch (e) { /* notifications unavailable */ }
+  });
+}
+
+
+/* ============================== Monthly report ==============================
+   A one-page PDF for a month: income, spending, what was saved, the top categories,
+   the biggest payments, and how the month compares with the one before it.
+   "Automatic" means the app notices a new month has started and offers last month's
+   report on the dashboard; the PDF is built on the device with html2canvas + jsPDF
+   (Arabic shaping needs the browser, so the page is rendered, not typeset).
+   ================================================================================ */
+function reportMonth() { return window.__reportMonth || addMonthsYM(curMonth(), -1); }
+function txOfMonth(ym) { return state.transactions.filter(t => String(t.date).slice(0, 7) === ym); }
+function monthIncomeOf(ym) { return txOfMonth(ym).filter(t => t.type === 'income').reduce((a, b) => a + b.amount, 0); }
+function monthSpendOf(ym) { return txOfMonth(ym).filter(t => t.type === 'expense' && !isPotTx(t)).reduce((a, b) => a + b.amount, 0); }
+function monthSavedOf(ym) {
+  const txs = txOfMonth(ym);
+  const goalSave = txs.filter(t => t.type === 'goalSave').reduce((a, b) => a + b.amount, 0);
+  const envSave = txs.filter(t => t.type === 'envelopeTransfer' && t.toEnvelopeId === 'env_savings').reduce((a, b) => a + b.amount, 0);
+  const pots = txs.filter(t => t.savingsPot).reduce((a, b) => a + b.amount, 0);
+  return goalSave + envSave + pots;
+}
+function monthPayoutOf(ym) { return txOfMonth(ym).filter(t => t.type === 'jameyaPayout').reduce((a, b) => a + b.amount, 0); }
+function reportExists(ym) { return (state.reports || []).some(r => r.id === ym); }
+function markReportGenerated(ym) {
+  if (!Array.isArray(state.reports)) state.reports = [];
+  if (!reportExists(ym)) state.reports.push({ id: ym, generatedAt: Date.now() });
+  saveState();
+}
+function monthlyReportNudge() {
+  const ar = isArabic(), ym = addMonthsYM(curMonth(), -1);
+  if (reportExists(ym)) return '';
+  if (!txOfMonth(ym).length) return '';
+  return `<div class="card" style="border-color:var(--primary-2);">
+    <div class="list-row" style="cursor:pointer;" onclick="window.__reportMonth='${ym}'; nav('monthlyReport');">
+      <div class="ico-badge">📄</div>
+      <div class="mid"><div class="t1">${ar ? 'تقرير ' + monthLabel(ym) + ' جاهز' : monthLabel(ym) + ' report is ready'}</div>
+      <div class="t2">${ar ? 'الملخص والـPDF في صفحة واحدة' : 'Summary and a one-page PDF'}</div></div>
+      <div class="amt neu">›</div>
+    </div>
+  </div>`;
+}
+function reportData(ym) {
+  const prev = addMonthsYM(ym, -1);
+  const txs = txOfMonth(ym);
+  const spendTx = txs.filter(t => t.type === 'expense' && !isPotTx(t) && !isSubTx(t));
+  const byCat = {};
+  spendTx.forEach(t => { byCat[t.envelopeId] = (byCat[t.envelopeId] || 0) + t.amount; });
+  const top = Object.entries(byCat).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const income = monthIncomeOf(ym), spend = monthSpendOf(ym), saved = monthSavedOf(ym);
+  const prevIncome = monthIncomeOf(prev), prevSpend = monthSpendOf(prev);
+  const biggest = txs.filter(t => t.type === 'expense' && !isPotTx(t))
+    .slice().sort((a, b) => b.amount - a.amount).slice(0, 3);
+  return {
+    ym, prev, income, spend, saved, prevIncome, prevSpend,
+    rate: income > 0 ? Math.round((saved / income) * 100) : 0,
+    top, biggest,
+    subs: monthSubTotalOf(ym), pots: txs.filter(t => t.savingsPot).reduce((a, b) => a + b.amount, 0),
+    payout: monthPayoutOf(ym),
+  };
+}
+function monthSubTotalOf(ym) { return txOfMonth(ym).filter(t => isSubTx(t)).reduce((a, b) => a + b.amount, 0); }
+
+/* ============================== Monthly report (V13 design) ==============================
+   One A4-landscape sheet that looks like the design he sent: navy header with the Flosy
+   lockup, four KPI cards, an expense donut, a three-month income/expense bar chart, tips,
+   notes and a footer. The screen shows the same sheet scaled to the phone width, and the
+   PDF is a capture of that exact sheet, so what he sees is what he downloads.
+   ================================================================================ */
+const REPORT_W = 1123, REPORT_H = 794;
+function reportCatColors() { return ['#2563EB', '#EF4444', '#F59E0B', '#10B981', '#8B5CF6', '#94A3B8']; }
+function reportNiceStep(x) {
+  const v = Math.max(1, Number(x) || 1);
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  const f = v / p;
+  const n = f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10;
+  return n * p;
+}
+function reportModel(ym) {
+  const ar = isArabic(), cur = state.settings.currency;
+  const d = reportData(ym);
+  const cats = (d.top || []).map((row, i) => {
+    const e = getEnvelope(row[0]);
+    return { label: e ? envLabel(e) : row[0], icon: e ? e.icon : '', amount: row[1], pct: d.spend > 0 ? Math.round((row[1] / d.spend) * 100) : 0, color: reportCatColors()[i] };
+  });
+  const topSum = (d.top || []).reduce((a, b) => a + b[1], 0);
+  const other = Math.max(0, d.spend - topSum);
+  if (other > 0.5) cats.push({ label: ar ? 'أخرى' : 'Other', icon: '', amount: other, pct: d.spend > 0 ? Math.round((other / d.spend) * 100) : 0, color: reportCatColors()[5] });
+
+  const series = [addMonthsYM(ym, -2), addMonthsYM(ym, -1), ym].map(m => ({
+    label: monthLabel(m), ym: m, income: monthIncomeOf(m), expense: monthSpendOf(m),
+  }));
+
+  const incomeDelta = d.prevIncome > 0 ? Math.round(((d.income - d.prevIncome) / d.prevIncome) * 100) : null;
+  const expenseDelta = d.prevSpend > 0 ? Math.round(((d.spend - d.prevSpend) / d.prevSpend) * 100) : null;
+  const netMonth = d.income - d.spend;
+  const rate = d.income > 0 ? Math.round((d.saved / d.income) * 100) : 0;
+  const rateWord = rate >= 20 ? (ar ? 'ممتاز' : 'great') : rate >= 10 ? (ar ? 'كويس' : 'good') : rate > 0 ? (ar ? 'محتاج تحسين' : 'needs work') : (ar ? 'لسه بدري' : 'early days');
+
+  // tips, written from his own numbers
+  const tips = [];
+  if (rate >= 20) tips.push(ar ? `إنت بتوفر ${rate}% من دخلك الشهر ده، أحسنت.` : `You saved ${rate}% of your income this month. Well done.`);
+  else if (rate > 0) tips.push(ar ? `وفرت ${rate}% من دخلك. لو وصلتها 20% هتفرق معاك آخر السنة.` : `You saved ${rate}% of your income. Getting to 20% would add up by year end.`);
+  else tips.push(ar ? 'الشهر ده مصروفك كان أكتر من دخلك. حدد سقف يومي بسيط وابدأ بيه.' : 'You spent more than you earned this month. Set a small daily cap and start there.');
+  if (cats[0]) {
+    if (cats[0].pct >= 25) tips.push(ar ? `لو قللت ${cats[0].label} 10% الشهر الجاي، توفر ${fmt(cats[0].amount * 0.1)} ${cur}.` : `Cutting ${cats[0].label} by 10% next month saves you ${fmt(cats[0].amount * 0.1)} ${cur}.`);
+    else tips.push(ar ? `أعلى مصروف عندك ${cats[0].label} بـ ${fmt(cats[0].amount)} ${cur}. حطله ميزانية تشوف الزيادة بدري.` : `Your biggest category is ${cats[0].label} at ${fmt(cats[0].amount)} ${cur}. Give it a budget to catch overruns early.`);
+  }
+
+  // notes, also from his data
+  const notes = [];
+  if (cats[0]) notes.push(ar ? `أعلى مصروف هذا الشهر كان على ${cats[0].label} (${cats[0].pct}% من مصروفك).` : `Top spending this month was ${cats[0].label} (${cats[0].pct}% of spending).`);
+  const over = budgetRows().filter(r => r.budget > 0 && r.pct >= 100);
+  if (over.length) notes.push(ar ? `عدّيت ميزانية: ${over.map(r => envLabel(r.e)).join('، ')}.` : `Over budget in: ${over.map(r => envLabel(r.e)).join(', ')}.`);
+  const dueRec = recurringDueThisMonth();
+  if (dueRec.length) {
+    const sum = dueRec.reduce((a, r) => a + (Number(r.amount) || 0), 0);
+    notes.push(ar ? `${dueRec.length} مصروف متكرر مستحق الشهر ده بإجمالي ${fmt(sum)} ${cur}.` : `${dueRec.length} recurring payment(s) due this month, ${fmt(sum)} ${cur} total.`);
+  }
+  const lateOwed = (state.owedToYou || []).filter(o => !o.returned && o.dueDate && o.dueDate < todayStr());
+  if (lateOwed.length) {
+    const sum = lateOwed.reduce((a, o) => a + owedRemaining(o), 0);
+    notes.push(ar ? `عندك ${lateOwed.length} حد متأخر في السداد، بإجمالي ${fmt(sum)} ${cur}.` : `${lateOwed.length} person(s) overdue on paying you back, ${fmt(sum)} ${cur} total.`);
+  }
+  if (!notes.length) notes.push(ar ? 'مفيش ملاحظات على الشهر ده.' : 'Nothing to flag this month.');
+
+  return {
+    ar, cur, d, cats, series, incomeDelta, expenseDelta, netMonth, rate, rateWord,
+    tips: tips.slice(0, 2), notes: notes.slice(0, 3),
+    balance: totalBalance(),
+  };
+}
+
+function reportDelta(deltaPct, ar, goodWhenDown) {
+  if (deltaPct === null || deltaPct === undefined) return `<span style="color:#94A3B8; font-weight:600;">${ar ? 'مفيش شهر للمقارنة' : 'nothing to compare'}</span>`;
+  const same = deltaPct === 0, up = deltaPct > 0;
+  const good = goodWhenDown ? !up : up;
+  const color = same ? '#64748B' : good ? '#15803D' : '#DC2626';
+  const arrow = same ? '→' : up ? '↑' : '↓';
+  return `<span style="color:${color}; font-weight:800;">${arrow} ${Math.abs(deltaPct)}%</span> <span style="color:#64748B;">${ar ? 'عن الشهر الماضي' : 'vs last month'}</span>`;
+}
+
+function rptIcon(name, color, size) {
+  const s = size || 16;
+  const paths = {
+    wallet: '<path d="M3 8.5A2.5 2.5 0 0 1 5.5 6H18a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V8.5Z"/><circle cx="16.5" cy="12.5" r="1.5"/>',
+    income: '<ellipse cx="12" cy="6.5" rx="6" ry="2.6"/><path d="M6 6.5v5c0 1.4 2.7 2.6 6 2.6s6-1.2 6-2.6v-5"/><path d="M6 11.5v5c0 1.4 2.7 2.6 6 2.6s6-1.2 6-2.6v-5"/>',
+    expense: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z"/><path d="M9 8h6"/><path d="M9 12h4"/>',
+    bars: '<path d="M4 20v-6"/><path d="M10 20V5"/><path d="M16 20v-9"/><path d="M22 20H2"/>',
+    chart: '<path d="M3 17l5-6 4 3 5-7"/><path d="M3 21h18"/>',
+    bulb: '<path d="M9 18h6"/><path d="M10 21h4"/><path d="M12 3a6 6 0 0 0-3.4 10.9V16h6.8v-2.1A6 6 0 0 0 12 3Z"/>',
+    pin: '<path d="M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11Z"/><circle cx="12" cy="10" r="2.4"/>'
+  };
+  return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="${color || '#fff'}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">${paths[name] || ''}</svg>`;
+}
+
+function reportKpiCard(opts) {
+  return `<div style="flex:1; background:${opts.bg}; border:1px solid ${opts.line}; border-radius:12px; padding:11px 13px; display:flex; flex-direction:column; gap:2px;">
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+      <div style="font-size:11.5px; color:#334155; font-weight:800;">${opts.label}</div>
+      <div style="width:32px; height:32px; border-radius:10px; background:${opts.chip}; display:flex; align-items:center; justify-content:center; font-size:16px;">${opts.icon}</div>
+    </div>
+    <div style="display:flex; align-items:baseline; gap:4px; direction:ltr; justify-content:flex-start;">
+      <div style="font-size:23px; font-weight:900; color:${opts.color || '#0F172A'}; letter-spacing:-.4px;">${fmt(opts.value)}</div>
+      <div style="font-size:10.5px; font-weight:800; color:#64748B;">${opts.cur}</div>
+    </div>
+    <div style="font-size:10px; color:#64748B; margin-top:1px;">${opts.sub}</div>
+  </div>`;
+}
+
+function reportDonut(cats, total, ar) {
+  const R = 84, C = 2 * Math.PI * R, sw = 30, size = 240;
+  let off = 0;
+  const segs = cats.map(c => {
+    const len = total > 0 ? (c.amount / total) * C : 0;
+    const seg = `<circle cx="${size / 2}" cy="${size / 2}" r="${R}" fill="none" stroke="${c.color}" stroke-width="${sw}" stroke-dasharray="${len} ${C - len}" stroke-dashoffset="${-off}" transform="rotate(-90 ${size / 2} ${size / 2})"></circle>`;
+    off += len;
+    return seg;
+  }).join('');
+  return `<div style="position:relative; width:${size}px; height:${size}px; flex:none;">
+    <svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" xmlns="http://www.w3.org/2000/svg">
+      <circle cx="${size / 2}" cy="${size / 2}" r="${R}" fill="none" stroke="#E2E8F0" stroke-width="${sw}"></circle>
+      ${segs}
+    </svg>
+    <div style="position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:1px;">
+      <div style="font-size:17px; font-weight:900; color:#0F172A; direction:ltr;">${fmt(total)}</div>
+      <div style="font-size:9.5px; color:#64748B; text-align:center; line-height:1.2;">${ar ? 'إجمالي<br>المصروفات' : 'total<br>spending'}</div>
+    </div>
+  </div>`;
+}
+
+function reportBars(series, ar) {
+  const max = Math.max(1, ...series.map(s => Math.max(s.income, s.expense)));
+  const step = reportNiceStep(max / 4);
+  const top = Math.ceil((max * 1.05) / step) * step;
+  const H = 222;
+  const grid = [0, 0.25, 0.5, 0.75, 1].map(f => `<div style="position:absolute; left:0; right:0; bottom:${f * H}px; border-top:${f === 1 ? '1.5px solid #CBD5E1' : '1px dashed #E2E8F0'};"></div>`).join('');
+  const yLabels = [1, 0.75, 0.5, 0.25, 0].map(f => `<div style="height:${H / 4}px; display:flex; align-items:flex-start; justify-content:flex-end; font-size:9px; color:#94A3B8; direction:ltr;">${fmt(top * f)}</div>`).join('');
+  const bars = series.map(s => {
+    const ih = Math.max(2, Math.round((s.income / top) * H));
+    const eh = Math.max(2, Math.round((s.expense / top) * H));
+    const empty = !(s.income > 0) && !(s.expense > 0);
+    if (empty) return `<div style="flex:1; display:flex; align-items:center; justify-content:center; color:#CBD5E1; font-size:15px; font-weight:800;">—</div>`;
+    return `<div style="flex:1; display:flex; align-items:flex-end; justify-content:center; gap:7px;">
+      <div style="display:flex; flex-direction:column; align-items:center; justify-content:flex-end;">
+        <div style="font-size:8.5px; color:#1D4ED8; font-weight:800; direction:ltr; margin-bottom:2px;">${fmt(s.income)}</div>
+        <div style="width:26px; height:${ih}px; background:linear-gradient(180deg,#60A5FA,#2563EB); border-radius:4px 4px 0 0;"></div>
+      </div>
+      <div style="display:flex; flex-direction:column; align-items:center; justify-content:flex-end;">
+        <div style="font-size:8.5px; color:#DC2626; font-weight:800; direction:ltr; margin-bottom:2px;">${fmt(s.expense)}</div>
+        <div style="width:26px; height:${eh}px; background:linear-gradient(180deg,#FCA5A5,#DC2626); border-radius:4px 4px 0 0;"></div>
+      </div>
+    </div>`;
+  }).join('');
+  const labels = series.map(s => `<div style="flex:1; text-align:center; font-size:9.5px; font-weight:700; color:${(!(s.income > 0) && !(s.expense > 0)) ? '#94A3B8' : '#475569'};">${s.label}</div>`).join('');
+  return `<div style="display:flex; gap:8px; margin-top:2px;">
+    <div style="width:30px; display:flex; flex-direction:column;">${yLabels}</div>
+    <div style="flex:1; min-width:0;">
+      <div style="position:relative; height:${H}px;">${grid}
+        <div style="position:absolute; inset:0; display:flex; align-items:flex-end;">${bars}</div>
+      </div>
+      <div style="display:flex; margin-top:5px;">${labels}</div>
+    </div>
+  </div>`;
+}
+
+function reportLegend(cats, ar) {
+  return `<div style="flex:1; min-width:0; display:flex; flex-direction:column; gap:7px;">
+    ${cats.length ? cats.map(c => `
+      <div style="display:flex; align-items:center; gap:7px;">
+        <div style="width:9px; height:9px; border-radius:50%; background:${c.color}; flex:none;"></div>
+        <div style="flex:1; min-width:0; font-size:11px; color:#1E293B; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${c.label}</div>
+        <div style="font-size:11px; color:#475569; font-weight:800; direction:ltr; flex:none;">${c.pct}%</div>
+        <div style="font-size:11px; color:#0F172A; font-weight:900; direction:ltr; width:92px; text-align:end; flex:none;">${fmt(c.amount)} <span style="font-size:9px; color:#64748B;">${state.settings.currency}</span></div>
+      </div>`).join('') : `<div style="font-size:11px; color:#94A3B8;">${ar ? 'مفيش مصاريف مسجلة الشهر ده.' : 'No spending recorded this month.'}</div>`}
+  </div>`;
+}
+
+function monthlyReportSheetHtml(ym) {
+  const m = reportModel(ym);
+  const ar = m.ar, cur = m.cur, d = m.d;
+  const panel = (title, icon, body, extraStyle) => `<div style="flex:1; min-width:0; background:#ffffff; border:1px solid #E2E8F0; border-radius:12px; display:flex; flex-direction:column; overflow:hidden; ${extraStyle || ''}">
+    <div style="background:#0B1B3A; color:#fff; padding:7px 12px; font-size:12px; font-weight:800; display:flex; align-items:center; gap:7px;">
+      <span style="font-size:13px;">${icon}</span><span>${title}</span>
+    </div>
+    <div style="flex:1; min-height:0; padding:10px 12px; display:flex; flex-direction:column; justify-content:center; gap:8px;">${body}</div>
+  </div>`;
+
+  const walletSvg = rptIcon('wallet', '#ffffff', 26);
+
+  return `<div id="reportSheet" dir="${ar ? 'rtl' : 'ltr'}" style="width:${REPORT_W}px; height:${REPORT_H}px; box-sizing:border-box; background:#EDF1F7; padding:14px; font-family:'Cairo','Segoe UI',system-ui,-apple-system,sans-serif; color:#0F172A; display:flex; flex-direction:column; gap:11px;">
+
+    <div style="background:linear-gradient(115deg,#08152E 0%,#122B54 55%,#1B3C74 100%); border-radius:13px; padding:13px 18px; display:flex; align-items:center; gap:16px; color:#fff; box-shadow:0 6px 16px rgba(8,21,46,.18);">
+      <div style="display:flex; align-items:center; gap:11px;">
+        <div style="width:50px; height:50px; border-radius:13px; background:linear-gradient(160deg,#3B82F6,#1D4ED8); display:flex; align-items:center; justify-content:center; box-shadow:0 3px 8px rgba(29,78,216,.35);">${walletSvg}</div>
+        <div>
+          <div style="font-size:25px; font-weight:900; letter-spacing:-.6px; line-height:1.05;">Flosy</div>
+          <div style="font-size:9.5px; color:#9DB2D4; letter-spacing:.5px; font-weight:700;">Personal Finance Tracker</div>
+        </div>
+      </div>
+      <div style="width:1px; height:42px; background:rgba(255,255,255,.16);"></div>
+      <div style="flex:1; min-width:0;">
+        <div style="font-size:20px; font-weight:900; line-height:1.25;">${ar ? 'التقرير المالي الشهري' : 'Monthly financial report'}</div>
+        <div style="font-size:10.5px; color:#A9BCDA;">${ar ? 'نظرة شاملة على مصاريفك ودخلك هذا الشهر' : 'A full look at your income and spending this month'}</div>
+      </div>
+      <div style="text-align:end; font-size:10px; color:#C7D5EC; line-height:1.85; white-space:nowrap;">
+        <div style="font-size:13px; font-weight:900; color:#fff;">${ar ? 'شهر ' : ''}${monthLabel(ym)}</div>
+        <div>${ar ? 'تقرير مُعد في' : 'generated'}: ${todayStr()}</div>
+      </div>
+    </div>
+
+    <div style="display:flex; gap:10px;">
+      ${reportKpiCard({ label: ar ? 'الرصيد الحالي' : 'Current balance', icon: rptIcon('wallet', '#1D4ED8', 18), value: m.balance, cur, bg: '#EFF6FF', line: '#DBEAFE', chip: '#DBEAFE', color: '#1D4ED8',
+        sub: `<b style="color:${m.netMonth >= 0 ? '#15803D' : '#DC2626'};">${m.netMonth >= 0 ? '↑ +' : '↓ '}${fmt(m.netMonth)} ${cur}</b> ${ar ? 'صافي الشهر' : 'net this month'}` })}
+      ${reportKpiCard({ label: ar ? 'إجمالي الدخل' : 'Total income', icon: rptIcon('income', '#15803D', 18), value: d.income, cur, bg: '#F0FDF4', line: '#DCFCE7', chip: '#DCFCE7', color: '#15803D',
+        sub: reportDelta(m.incomeDelta, ar, false) })}
+      ${reportKpiCard({ label: ar ? 'إجمالي المصروفات' : 'Total spending', icon: rptIcon('expense', '#DC2626', 18), value: d.spend, cur, bg: '#FEF2F2', line: '#FEE2E2', chip: '#FEE2E2', color: '#DC2626',
+        sub: reportDelta(m.expenseDelta, ar, true) })}
+      ${reportKpiCard({ label: ar ? 'نسبة الادخار' : 'Savings rate', icon: rptIcon('chart', '#334155', 18), value: m.rate, cur: '%', bg: '#F8FAFC', line: '#E2E8F0', chip: '#E2E8F0', color: '#0F172A',
+        sub: `<b style="color:${m.rate >= 20 ? '#15803D' : m.rate >= 10 ? '#B45309' : '#DC2626'};">${m.rateWord}</b> ${ar ? '· من دخلك' : '· of income'}` })}
+    </div>
+
+    <div style="display:flex; gap:10px; flex:1; min-height:0;">
+      ${panel(ar ? 'تفاصيل المصروفات' : 'Spending breakdown', rptIcon('bars', '#fff', 15), `<div style="display:flex; align-items:center; gap:12px; min-height:0;">${reportDonut(m.cats, d.spend, ar)}${reportLegend(m.cats, ar)}</div>`)}
+      ${panel(ar ? 'الملخص الشهري' : 'Monthly summary', rptIcon('chart', '#fff', 15), `
+        <div style="display:flex; gap:12px; font-size:10px; color:#475569; font-weight:800; margin-bottom:2px;">
+          <div style="display:flex; align-items:center; gap:4px;"><span style="width:9px;height:9px;border-radius:2px;background:#2563EB;display:inline-block;"></span>${ar ? 'الدخل' : 'Income'}</div>
+          <div style="display:flex; align-items:center; gap:4px;"><span style="width:9px;height:9px;border-radius:2px;background:#DC2626;display:inline-block;"></span>${ar ? 'المصروفات' : 'Spending'}</div>
+        </div>
+        ${reportBars(m.series, ar)}`)}
+    </div>
+
+    <div style="display:flex; gap:10px;">
+      ${panel(ar ? 'نصائح من Flosy' : 'Tips from Flosy', rptIcon('bulb', '#fff', 15), `<div style="background:#EFF6FF; border:1px solid #DBEAFE; border-radius:9px; padding:9px 11px; display:flex; flex-direction:column; gap:6px;">
+        ${m.tips.map(t => `<div style="display:flex; gap:7px; font-size:11px; color:#1E293B; line-height:1.55;"><span style="color:#2563EB; font-weight:900;">•</span><span>${t}</span></div>`).join('')}
+      </div>`)}
+      ${panel(ar ? 'ملاحظات هامة' : 'Notes', rptIcon('pin', '#fff', 15), `<div style="display:flex; flex-direction:column; gap:6px;">
+        ${m.notes.map(n => `<div style="display:flex; gap:7px; font-size:11px; color:#1E293B; line-height:1.55;"><span style="color:#DC2626; font-weight:900;">•</span><span>${n}</span></div>`).join('')}
+      </div>`)}
+    </div>
+
+    <div style="background:#0B1B3A; border-radius:11px; padding:8px 16px; display:flex; align-items:center; justify-content:space-between; color:#fff;">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <div style="width:26px; height:26px; border-radius:8px; background:linear-gradient(160deg,#3B82F6,#1D4ED8); display:flex; align-items:center; justify-content:center;">
+          ${rptIcon('wallet', '#ffffff', 15)}
+        </div>
+        <div style="font-size:12.5px; font-weight:900;">Flosy</div>
+      </div>
+      <div style="font-size:10.5px; color:#C7D5EC;">${ar ? 'إدارة أفضل.. لحياة مالية أذكى' : 'Better money, a smarter life'}</div>
+      <div style="font-size:10.5px; color:#C7D5EC;">${ar ? 'مع تحيات فريق' : 'from the'} <b style="color:#fff;">CodePrint</b></div>
+    </div>
+  </div>`;
+}
+
+function renderMonthlyReport() {
+  const ar = isArabic(), ym = reportMonth();
+  const canNext = ym < curMonth();
+  return `
+  <div class="btn-row" style="margin-bottom:10px;">
+    <button class="btn btn-outline btn-sm" onclick="window.__reportMonth='${addMonthsYM(ym, -1)}'; render();">‹ ${monthLabel(addMonthsYM(ym, -1))}</button>
+    <div style="flex:1; text-align:center; font-weight:800;">${monthLabel(ym)}</div>
+    <button class="btn btn-outline btn-sm" ${canNext ? `onclick="window.__reportMonth='${addMonthsYM(ym, 1)}'; render();"` : 'disabled'}>${monthLabel(addMonthsYM(ym, 1))} ›</button>
+  </div>
+  <div class="btn-row" style="margin-bottom:8px;">
+    <button class="btn btn-outline btn-sm" style="flex:1;" onclick="window.__reportZoom=!window.__reportZoom; render();">${window.__reportZoom ? (ar ? '↔️ تصغير للمعاينة' : '↔️ Fit to screen') : (ar ? '🔍 عرض بحجم كبير' : '🔍 View large')}</button>
+  </div>
+  <div id="reportWrap" style="direction:ltr; width:100%; overflow:hidden; border-radius:14px; box-shadow:var(--shadow); background:#EDF1F7;">
+    <div id="reportScale" style="width:${REPORT_W}px; transform-origin:top left;">${monthlyReportSheetHtml(ym)}</div>
+  </div>
+  <div class="btn-row" style="margin-top:12px;">
+    <button class="btn btn-primary" style="flex:1;" onclick="downloadMonthlyReportPdf()">⬇️ ${ar ? 'تحميل PDF' : 'Download PDF'}</button>
+  </div>
+  <p class="small-note" style="margin-top:8px;">${ar
+    ? 'الـPDF هو نفس الصفحة دي بالظبط، بيتعمل على جهازك (صورة عالية الجودة في صفحة A4 أفقية) عشان العربي يطلع مظبوط.'
+    : 'The PDF is this exact page, rendered on your device (high-resolution image on an A4 landscape page) so Arabic comes out right.'}</p>
+  `;
+}
+
+function scaleReportSheet() {
+  const wrap = document.getElementById('reportWrap');
+  const inner = document.getElementById('reportScale');
+  if (!wrap || !inner) return;
+  if (window.__reportZoom) {
+    inner.style.transform = 'none';
+    wrap.style.overflow = 'auto';
+    wrap.style.height = '68vh';
+    wrap.style.webkitOverflowScrolling = 'touch';
+    if (!wrap.__scrolled) { wrap.__scrolled = true; setTimeout(function () { wrap.scrollLeft = wrap.scrollWidth; }, 0); }
+    return;
+  }
+  wrap.style.overflow = 'hidden';
+  const w = wrap.clientWidth || 0;
+  if (!w) return;
+  const sc = Math.min(1, w / REPORT_W);
+  inner.style.transform = 'scale(' + sc + ')';
+  wrap.style.height = Math.round(REPORT_H * sc) + 'px';
+}
+window.addEventListener('resize', function () { if (currentScreen === 'monthlyReport') scaleReportSheet(); });
+
+async function monthlyReportPdf(ym) {
+  const wrap = document.getElementById('reportWrap');
+  const node = document.getElementById('reportScale');
+  if (!node) throw new Error('report not rendered');
+  if (!window.html2canvas) throw new Error('html2canvas missing');
+  if (!window.jspdf || !window.jspdf.jsPDF) throw new Error('jsPDF missing');
+  const prevTransform = node.style.transform, prevHeight = wrap ? wrap.style.height : '', prevOverflow = wrap ? wrap.style.overflow : '';
+  node.style.transform = 'none';
+  if (wrap) { wrap.style.height = REPORT_H + 'px'; wrap.style.overflow = 'visible'; }
+  let canvas;
+  try {
+    canvas = await window.html2canvas(node, { scale: 2, backgroundColor: '#EDF1F7', logging: false, useCORS: true, width: REPORT_W, height: REPORT_H, windowWidth: REPORT_W, windowHeight: REPORT_H });
+  } finally {
+    node.style.transform = prevTransform;
+    if (wrap) { wrap.style.height = prevHeight; wrap.style.overflow = prevOverflow; }
+  }
+  const { jsPDF } = window.jspdf;
+  const pdf = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'landscape' });
+  const pw = pdf.internal.pageSize.getWidth(), ph = pdf.internal.pageSize.getHeight();
+  const margin = 10;
+  const ratio = Math.min((pw - margin * 2) / canvas.width, (ph - margin * 2) / canvas.height);
+  const w = canvas.width * ratio, h = canvas.height * ratio;
+  pdf.addImage(canvas.toDataURL('image/jpeg', 0.95), 'JPEG', (pw - w) / 2, (ph - h) / 2, w, h);
+  const blob = pdf.output('blob');
+  return { blob: blob, pages: pdf.getNumberOfPages(), bytes: blob.size };
+}
+async function downloadMonthlyReportPdf() {
+  const ar = isArabic(), ym = reportMonth();
+  try {
+    const out = await monthlyReportPdf(ym);
+    const url = URL.createObjectURL(out.blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'flosy-report-' + ym + '.pdf';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    markReportGenerated(ym);
+    toast(ar ? 'التقرير نزل 📄' : 'Report downloaded 📄');
+    render();
+  } catch (e) {
+    toast(ar ? 'تعذّر عمل الـPDF: ' + e.message : 'Could not build the PDF: ' + e.message);
+  }
+}
+
+/* ============================== Recurring expenses (المصاريف المتكررة) ==============================
+   Rent, subscriptions, the internet bill. Each one has an amount, a day of the month and
+   a wallet. Nothing is ever written to his transactions without a tap: the app shows what
+   is due and he confirms, then it lands as a normal expense (so budgets and analytics see it).
+   ================================================================================ */
+function recurringList() { if (!Array.isArray(state.recurring)) state.recurring = []; return state.recurring; }
+function recurringPaidMap(r) { const map = {}; (r.paid || []).forEach(p => { map[p.month] = p; }); return map; }
+function recurringHandled(r, month) { const map = recurringPaidMap(r); return !!(map[month] && (map[month].txId || map[month].skipped)); }
+function recurringDueThisMonth() {
+  const cm = curMonth();
+  return recurringList().filter(r => !r.paused && (!r.startMonth || r.startMonth <= cm) && !recurringHandled(r, cm));
+}
+function recurringMonthlyTotal() {
+  return recurringList().filter(r => !r.paused).reduce((a, r) => a + (Number(r.amount) || 0), 0);
+}
+function recurringIcon(r) { return r.icon || '🔁'; }
+
+function renderRecurring() {
+  const ar = isArabic(), cur = state.settings.currency;
+  const list = recurringList();
+  const due = recurringDueThisMonth();
+  return `
+  <div class="card">
+    <p class="small-note" style="margin-bottom:10px;">${ar
+      ? 'الإيجار والاشتراكات الشهرية. التطبيق بيفكرك بيهم أول كل شهر، ومش بيسجل حاجة غير لما تأكد بنفسك.'
+      : 'Rent and monthly subscriptions. The app reminds you at the start of each month and only records a payment when you confirm.'}</p>
+    <div class="month-row" style="margin-bottom:12px;">
+      <div class="month-card"><div class="v">${list.filter(r => !r.paused).length}</div><div class="l">${ar ? 'متكرر شغال' : 'active'}</div></div>
+      <div class="month-card"><div class="v">${fmt(recurringMonthlyTotal())}</div><div class="l">${ar ? 'إجمالي شهري' : 'per month'}</div></div>
+      <div class="month-card"><div class="v">${due.length}</div><div class="l">${ar ? 'مستحق الشهر ده' : 'due now'}</div></div>
+    </div>
+    <button class="btn btn-primary" onclick="openRecurringSheet()">➕ ${ar ? 'مصروف متكرر جديد' : 'New recurring expense'}</button>
+  </div>
+  ${list.length ? list.map(r => recurringCardHtml(r)).join('') : emptyState('🔁', ar ? 'مفيش مصاريف متكررة' : 'Nothing recurring yet', ar ? 'ضيف الإيجار أو الاشتراك' : 'Add rent or a subscription')}
+  `;
+}
+
+function recurringCardHtml(r) {
+  const ar = isArabic(), cur = state.settings.currency;
+  const cm = curMonth();
+  const map = recurringPaidMap(r);
+  const thisEntry = map[cm];
+  const due = recurringDueThisMonth().some(x => x.id === r.id);
+  const late = due && (Number(r.day) || 1) < dayOfMonth();
+  const paid = thisEntry && thisEntry.txId;
+  const skipped = thisEntry && thisEntry.skipped;
+  const env = getEnvelope(r.envelopeId);
+  return `
+  <div class="card" style="margin-bottom:10px; ${r.paused ? 'opacity:.6;' : ''}">
+    <div class="list-row">
+      <div class="ico-badge">${recurringIcon(r)}</div>
+      <div class="mid">
+        <div class="t1">${escAttr(r.name)}</div>
+        <div class="t2">${ar ? 'يوم' : 'day'} ${r.day} · ${env ? env.icon + ' ' + envLabel(env) : ''}${r.paused ? ' · ' + (ar ? 'موقوف' : 'paused') : ''}</div>
+      </div>
+      <div class="amt neu">${fmt(r.amount)} ${cur}</div>
+    </div>
+    <div class="btn-row" style="margin-top:10px;">
+      ${due ? `<button class="btn ${late ? 'btn-accent' : 'btn-primary'} btn-sm" style="flex:1;" onclick="recurringPay('${r.id}')">✅ ${ar ? 'سجّل الدفع' : 'Confirm payment'}</button>
+               <button class="btn btn-outline btn-sm" onclick="recurringSkip('${r.id}')">${ar ? 'تخطي الشهر' : 'Skip month'}</button>`
+        : `<span class="small-note">${paid ? (ar ? 'مدفوع الشهر ده ✔' : 'paid this month ✔') : (skipped ? (ar ? 'اتخطى الشهر ده' : 'skipped this month') : '')}</span>
+           <button class="btn btn-outline btn-sm" onclick="openRecurringSheet('${r.id}')">${ar ? 'تعديل' : 'Edit'}</button>`}
+    </div>
+  </div>`;
+}
+
+function recurringDashboardCard() {
+  const ar = isArabic(), cur = state.settings.currency;
+  const due = recurringDueThisMonth();
+  return `
+  <div class="section-head"><h2>🔁 ${ar ? 'مستحق الشهر ده' : 'Due this month'}</h2><button class="link" onclick="nav('recurring')">${t('seeAll')}</button></div>
+  <div class="card">
+    ${due.slice(0, 3).map(r => `
+      <div class="list-row">
+        <div class="ico-badge">${recurringIcon(r)}</div>
+        <div class="mid"><div class="t1">${escAttr(r.name)}</div><div class="t2">${ar ? 'يوم' : 'day'} ${r.day}</div></div>
+        <button class="btn btn-outline btn-sm" onclick="recurringPay('${r.id}')">${fmt(r.amount)} ${cur}</button>
+      </div>`).join('')}
+    ${due.length > 3 ? `<div class="small-note" style="margin-top:8px;">+${due.length - 3} ${ar ? 'كمان' : 'more'}</div>` : ''}
+  </div>`;
+}
+
+function openRecurringSheet(id) {
+  const ar = isArabic();
+  const r = id ? recurringList().find(x => x.id === id) : null;
+  openSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-head"><h3>🔁 ${r ? (ar ? 'تعديل' : 'Edit') : (ar ? 'مصروف متكرر جديد' : 'New recurring expense')}</h3><button class="icon-btn" onclick="closeSheet()">✕</button></div>
+    <div class="form-group"><label>${ar ? 'الاسم' : 'Name'}</label><input type="text" id="rcName" value="${r ? escAttr(r.name) : ''}" placeholder="${ar ? 'مثلاً: النت' : 'e.g. internet'}"></div>
+    <div class="form-group"><label>${t('amount')}</label><input type="number" inputmode="decimal" id="rcAmount" value="${r ? r.amount : ''}" placeholder="200"></div>
+    <div class="form-group"><label>${ar ? 'يوم الشهر' : 'Day of month'}</label><input type="number" id="rcDay" min="1" max="31" value="${r ? r.day : 1}"></div>
+    <div class="form-group"><label>${t('category')}</label>
+      <select id="rcEnv">${state.envelopes.map(e => `<option value="${e.id}" ${r && r.envelopeId === e.id ? 'selected' : ''}>${e.icon} ${envLabel(e)}</option>`).join('')}</select></div>
+    <div class="form-group"><label>${t('wallet')}</label>
+      <select id="rcWallet">${state.wallets.map(w => `<option value="${w.id}" ${r && r.walletId === w.id ? 'selected' : ''}>${w.icon} ${walLabel(w)}</option>`).join('')}</select></div>
+    <label class="card" style="display:flex; align-items:center; justify-content:space-between; gap:10px; cursor:pointer; margin-bottom:12px;">
+      <span><div class="t1" style="font-weight:800; font-size:13.5px;">${ar ? 'موقوف مؤقتًا' : 'Paused'}</div>
+      <div class="small-note">${ar ? 'مش هيفكرك بيه لحد ما ترجعه' : 'No reminders until you turn it back on'}</div></span>
+      <input type="checkbox" id="rcPaused" ${r && r.paused ? 'checked' : ''} style="width:20px; height:20px;">
+    </label>
+    <button class="btn btn-primary" onclick="saveRecurring(${r ? `'${r.id}'` : 'null'})">${t('save')}</button>
+    ${r ? `<button class="btn btn-outline" style="width:100%; margin-top:8px;" onclick="deleteRecurring('${r.id}')">🗑 ${ar ? 'حذف' : 'Delete'}</button>` : ''}
+  `);
+}
+function saveRecurring(id) {
+  const ar = isArabic();
+  const name = ((document.getElementById('rcName') || {}).value || '').trim();
+  const amount = parseFloat((document.getElementById('rcAmount') || {}).value);
+  let day = parseInt((document.getElementById('rcDay') || {}).value, 10) || 1;
+  if (day < 1) day = 1; if (day > 31) day = 31;
+  if (!name) { toast(ar ? 'اكتب اسم المصروف' : 'Give it a name'); return; }
+  if (!(amount > 0)) { toast(ar ? 'اكتب مبلغ صحيح' : 'Enter a valid amount'); return; }
+  const fields = {
+    name: name, amount: amount, day: day,
+    envelopeId: (document.getElementById('rcEnv') || {}).value || (state.envelopes[0] || {}).id,
+    walletId: (document.getElementById('rcWallet') || {}).value || (state.wallets[0] || {}).id,
+    paused: !!(document.getElementById('rcPaused') || {}).checked,
+  };
+  if (id) {
+    const r = recurringList().find(x => x.id === id);
+    Object.assign(r, fields);
+  } else {
+    recurringList().push(Object.assign({ id: uid(), startMonth: curMonth(), paid: [], icon: '🔁', createdAt: Date.now() }, fields));
+  }
+  saveState(); closeSheet(); render(); toast(ar ? 'اتحفظ' : 'Saved');
+}
+function deleteRecurring(id) {
+  const ar = isArabic();
+  if (!confirm(ar ? 'تحذف المصروف المتكرر؟ الدفعات المسجلة هتفضل في العمليات.' : 'Delete it? Payments already recorded stay in transactions.')) return;
+  state.recurring = recurringList().filter(x => x.id !== id);
+  saveState(); closeSheet(); render(); toast(ar ? 'اتحذف' : 'Deleted');
+}
+function recurringPay(id, month) {
+  const r = recurringList().find(x => x.id === id); if (!r) return;
+  const ar = isArabic(), cur = state.settings.currency;
+  const m = month || curMonth();
+  if (recurringHandled(r, m)) { toast(ar ? 'الشهر ده متسجل خلاص' : 'That month is already handled'); return; }
+  const amount = Number(r.amount) || 0;
+  const walletId = r.walletId || (state.wallets[0] || {}).id;
+  const envId = r.envelopeId || (state.envelopes[0] || {}).id;
+  cashResolve(amount, walletId, function (paidCounts, changeCounts) {
+    const cashFields = (paidCounts && Object.keys(paidCounts).length) ? { cashPaid: paidCounts, cashChange: changeCounts || {} } : {};
+    if (cashFields.cashPaid) applyCashMovement(cashFields.cashPaid, cashFields.cashChange, +1);
+    const txId = uid();
+    state.transactions.push(Object.assign({
+      id: txId, type: 'expense', amount: amount, envelopeId: envId, date: todayStr(), walletId: walletId,
+      description: r.name + ' — ' + monthLabel(m), recurringId: r.id, recurringMonth: m, createdAt: Date.now(),
+    }, cashFields));
+    r.paid = (r.paid || []).concat([{ month: m, txId: txId, date: todayStr(), amount: amount }]);
+    saveState(); closeSheet(); render(); toast(ar ? `اتسجل ${r.name} (${fmt(amount)} ${cur})` : `${r.name} recorded`);
+  });
+}
+function recurringSkip(id) {
+  const ar = isArabic();
+  const r = recurringList().find(x => x.id === id); if (!r) return;
+  const m = curMonth();
+  if (recurringHandled(r, m)) return;
+  if (!confirm(ar ? 'تخطي الشهر ده من غير ما يتسجل مصروف؟' : 'Skip this month without recording an expense?')) return;
+  r.paid = (r.paid || []).concat([{ month: m, skipped: true, date: todayStr() }]);
+  saveState(); render(); toast(ar ? 'اتخطى الشهر ده' : 'Skipped');
+}
+
+/* ============================== جمعية (rotating savings circle) ==============================
+   A circle: N members pay `monthly` each month; each member collects N × monthly once, in
+   turn. His own words: "100 per month with 5 members, I am last, so I pay 100 a month until
+   my turn and then collect 500".
+   Money rules used here:
+   - a monthly payment is recorded as an expense tagged savingsPot, so wallet balance goes
+     down but it is NOT counted as spending in analytics (saving, not consuming);
+   - the payout is its own transaction type, so it raises the balance and the wallet without
+     inflating "income this month";
+   - the next unpaid instalment is reserved out of available money;
+   - payments are recorded by one tap, never written silently behind his back.
+   ================================================================================ */
+function jameyaList() { if (!Array.isArray(state.jameya)) state.jameya = []; return state.jameya; }
+function curMonth() { return todayStr().slice(0, 7); }
+function addMonthsYM(ym, n) {
+  const parts = String(ym || curMonth()).split('-');
+  const y = Number(parts[0]), m = Number(parts[1]);
+  const d = new Date(y, m - 1 + n, 1);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+}
+function monthLabel(ym) {
+  const parts = String(ym).split('-');
+  const mi = Number(parts[1]) - 1;
+  const names = t('months') || [];
+  return (names[mi] ? names[mi] : parts[1]) + ' ' + parts[0];
+}
+function jameyaPayout(j) { return (Number(j.monthly) || 0) * (Number(j.members) || 0); }
+function jameyaCollectMonth(j) { return addMonthsYM(j.startMonth, Math.max(0, (Number(j.position) || 1) - 1)); }
+// If he is the last in the order there is nobody after him, so the circle ends at
+// his payout. If someone is after him he keeps paying until the last month.
+function jameyaKeepsPaying(j) { return (Number(j.position) || 1) < (Number(j.members) || 0); }
+function jameyaActiveMonths(j) {
+  const ms = [];
+  for (let i = 0; i < (Number(j.members) || 0); i++) ms.push(addMonthsYM(j.startMonth, i));
+  if (j.collectedMonth && !jameyaKeepsPaying(j)) return ms.filter(m => m <= j.collectedMonth);
+  return ms;
+}
+function jameyaPaidMap(j) { const map = {}; (j.paid || []).forEach(p => { map[p.month] = p; }); return map; }
+function jameyaNextDue(j) { const paid = jameyaPaidMap(j); return jameyaActiveMonths(j).find(m => !paid[m]) || null; }
+function jameyaPaidCount(j) { const paid = jameyaPaidMap(j); return jameyaActiveMonths(j).filter(m => paid[m]).length; }
+function jameyaRemaining(j) { const paid = jameyaPaidMap(j); return jameyaActiveMonths(j).filter(m => !paid[m]).length * (Number(j.monthly) || 0); }
+function jameyaUpcomingReserved() {
+  return jameyaList().reduce((a, j) => a + (jameyaNextDue(j) ? (Number(j.monthly) || 0) : 0), 0);
+}
+
+function jameyaCardHtml(j) {
+  const ar = isArabic(), cur = state.settings.currency;
+  const months = jameyaActiveMonths(j);
+  const paidCount = jameyaPaidCount(j);
+  const pct = months.length ? Math.round((paidCount / months.length) * 100) : 0;
+  const next = jameyaNextDue(j);
+  const collectMonth = jameyaCollectMonth(j);
+  const collected = !!j.collectedMonth;
+  const overdue = next && next < curMonth();
+  return `
+  <div class="card" style="margin-bottom:10px;">
+    <div class="list-row" style="cursor:pointer;" onclick="openJameyaDetail('${j.id}')">
+      <div class="ico-badge">🔄</div>
+      <div class="mid">
+        <div class="t1">${j.name}</div>
+        <div class="t2">${fmt(j.monthly)} ${cur} × ${j.members} ${ar ? 'أعضاء' : 'members'} · ${ar ? 'دورك' : 'your turn'}: ${monthLabel(collectMonth)}</div>
+      </div>
+      <div class="amt neu">${fmt(jameyaPayout(j))} ${cur}</div>
+    </div>
+    <div class="progress-track" style="margin:8px 0 4px;"><div class="progress-fill" style="width:${pct}%; background:${pct >= 100 ? 'var(--good)' : 'var(--primary-2)'}"></div></div>
+    <div class="small-note">${ar ? 'دفعت' : 'Paid'} ${paidCount}/${months.length} · ${ar ? 'المتبقي عليك' : 'left to pay'}: ${fmt(jameyaRemaining(j))} ${cur}${collected ? ` · ${ar ? 'قبضت' : 'collected'} ${monthLabel(j.collectedMonth)}` : ''}</div>
+    <div class="btn-row" style="margin-top:10px;">
+      ${next ? `<button class="btn ${overdue ? 'btn-accent' : 'btn-primary'} btn-sm" style="flex:1;" onclick="jameyaPay('${j.id}','${next}')">💸 ${ar ? 'دفع شهر' : 'Pay'} ${monthLabel(next)}${overdue ? (ar ? ' (متأخر)' : ' (late)') : ''}</button>` : ''}
+      ${(!collected && collectMonth <= curMonth()) ? `<button class="btn btn-accent btn-sm" style="flex:1;" onclick="jameyaCollect('${j.id}')">🎉 ${ar ? 'قبضت' : 'Collected'}</button>` : ''}
+      ${collected && !jameyaKeepsPaying(j) ? `<span class="small-note">${ar ? 'خلصت الجمعية — إنت آخر واحد' : 'Circle finished — you were last'}</span>` : ''}
+    </div>
+  </div>`;
+}
+function jameyaDashboardCard() {
+  const ar = isArabic();
+  const active = jameyaList();
+  const nextItem = active.map(j => ({ j, m: jameyaNextDue(j) })).filter(x => x.m).sort((a, b) => a.m < b.m ? -1 : 1)[0];
+  return `
+  <div class="section-head"><h2>🔄 ${ar ? 'الجمعية' : 'Savings circle'}</h2><button class="link" onclick="nav('jameya')">${t('seeAll')}</button></div>
+  ${nextItem ? `<div class="card">
+    <div class="list-row" style="cursor:pointer;" onclick="openJameyaDetail('${nextItem.j.id}')">
+      <div class="ico-badge">🔄</div>
+      <div class="mid"><div class="t1">${nextItem.j.name}</div>
+        <div class="t2">${ar ? 'الشهر الجاي' : 'next'}: ${monthLabel(nextItem.m)} · ${ar ? 'دفعت' : 'paid'} ${jameyaPaidCount(nextItem.j)}/${jameyaActiveMonths(nextItem.j).length}</div></div>
+      <div class="amt neg">${fmt(nextItem.j.monthly)} ${state.settings.currency}</div>
+    </div>
+  </div>` : ''}`;
+}
+function jameyaAnalyticsCard() {
+  const ar = isArabic(), cur = state.settings.currency;
+  const list = jameyaList();
+  const paidThisMonth = list.reduce((a, j) => a + (jameyaPaidMap(j)[curMonth()] ? (Number(j.monthly) || 0) : 0), 0);
+  return `<div class="card">
+    <div class="list-row"><div class="ico-badge">🔄</div>
+      <div class="mid"><div class="t1">${ar ? 'الجمعية (توفير، مش صرف)' : 'Savings circle (saving, not spending)'}</div>
+      <div class="t2">${ar ? 'مدفوع الشهر ده' : 'paid this month'}: ${fmt(paidThisMonth)} ${cur} · ${ar ? 'المتبقي' : 'left'}: ${fmt(list.reduce((a, j) => a + jameyaRemaining(j), 0))} ${cur}</div></div>
+      <div class="amt neu">${list.length}</div></div>
+  </div>`;
+}
+
+function renderJameya() {
+  const ar = isArabic();
+  const list = jameyaList();
+  return `
+  <div class="card">
+    <p class="small-note" style="margin-bottom:10px;">${ar
+      ? 'الجمعية: بتدفع كل شهر مبلغ ثابت، وكل واحد بيقبض الدور كله مرة واحدة. سجّل دفعاتك هنا والتطبيق يحسبلك ميعاد قبضك والمتبقي عليك، ويحجز الشهر الجاي من فلوسك المتاحة.'
+      : 'A rotating savings circle: everyone pays a fixed amount monthly, and each member collects the whole pot once, in turn. Log your payments here and the app tracks your turn, what is left, and reserves the next instalment.'}</p>
+    <button class="btn btn-primary" onclick="openAddJameyaSheet()">➕ ${ar ? 'جمعية جديدة' : 'New circle'}</button>
+  </div>
+  ${list.length ? list.map(j => jameyaCardHtml(j)).join('') : emptyState('🔄', ar ? 'مفيش جمعيات لسه' : 'No circles yet', ar ? 'ابدأ بواحدة وحدد المبلغ وعدد الأعضاء ودورك' : 'Add one with the amount, members and your turn')}
+  `;
+}
+
+function openAddJameyaSheet() {
+  const ar = isArabic();
+  openSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-head"><h3>🔄 ${ar ? 'جمعية جديدة' : 'New circle'}</h3><button class="icon-btn" onclick="closeSheet()">✕</button></div>
+    <div class="form-group"><label>${ar ? 'اسم الجمعية' : 'Name'}</label><input type="text" id="jmName" placeholder="${ar ? 'مثلاً: جمعية الشلة' : 'e.g. friends circle'}"></div>
+    <div class="form-group"><label>${ar ? 'المبلغ الشهري' : 'Monthly amount'}</label><input type="number" id="jmMonthly" placeholder="100" oninput="jameyaPreview()"></div>
+    <div class="form-group"><label>${ar ? 'عدد الأعضاء' : 'Members'}</label><input type="number" id="jmMembers" placeholder="5" oninput="jameyaPreview()"></div>
+    <div class="form-group"><label>${ar ? 'دورك رقم كام؟' : 'Your turn (position)'}</label><input type="number" id="jmPosition" placeholder="5" oninput="jameyaPreview()"></div>
+    <div class="form-group"><label>${ar ? 'الشهر اللي بتبدأ فيه' : 'Start month'}</label><input type="month" id="jmStart" value="${curMonth()}" oninput="jameyaPreview()"></div>
+    <div class="form-group"><label>${ar ? 'بتدفع من محفظة' : 'Pay from wallet'}</label>
+      <select id="jmWallet">${state.wallets.map(w => `<option value="${w.id}">${w.icon} ${walLabel(w)}</option>`).join('')}</select></div>
+    <div class="form-group"><label>${ar ? 'القسم' : 'Envelope'}</label>
+      <select id="jmEnv">${state.envelopes.map(e => `<option value="${e.id}" ${e.id === 'env_savings' ? 'selected' : ''}>${e.icon} ${envLabel(e)}</option>`).join('')}</select></div>
+    <div class="card" style="margin-bottom:12px;">
+      <div class="t1" style="font-weight:800; font-size:13.5px;">${ar ? 'بعد ما تقبض' : 'After you collect'}</div>
+      <div class="small-note">${ar
+        ? 'لو دورك آخر واحد في الجمعية، الجمعية بتخلص عند القبض. لو في حد بعدك، بتكمل دفع لحد آخر شهر.'
+        : 'If your turn is last, the circle ends at your payout. If someone comes after you, you keep paying until the last month.'}</div>
+    </div>
+    <div id="jmPreview" class="small-note" style="margin-bottom:12px;"></div>
+    <button class="btn btn-primary" onclick="saveJameya()">${t('save')}</button>
+  `);
+  jameyaPreview();
+}
+function jameyaPreview() {
+  const box = document.getElementById('jmPreview'); if (!box) return;
+  const ar = isArabic(), cur = state.settings.currency;
+  const monthly = parseFloat((document.getElementById('jmMonthly') || {}).value) || 0;
+  const members = parseInt((document.getElementById('jmMembers') || {}).value, 10) || 0;
+  const pos = parseInt((document.getElementById('jmPosition') || {}).value, 10) || 1;
+  const start = (document.getElementById('jmStart') || {}).value || curMonth();
+  if (!monthly || !members) { box.textContent = ar ? 'اكتب المبلغ وعدد الأعضاء وهتشوف الحساب هنا.' : 'Enter amount and members to see the maths.'; return; }
+  const collect = addMonthsYM(start, Math.max(0, Math.min(pos, members) - 1));
+  box.innerHTML = ar
+    ? `هتدفع <b>${fmt(monthly)} ${cur}</b> × <b>${members}</b> شهر = <b>${fmt(monthly * members)} ${cur}</b>، وتقبضهم في <b>${monthLabel(collect)}</b>.`
+    : `You pay <b>${fmt(monthly)} ${cur}</b> × <b>${members}</b> months = <b>${fmt(monthly * members)} ${cur}</b>, and collect in <b>${monthLabel(collect)}</b>.`;
+}
+function saveJameya() {
+  const ar = isArabic();
+  const name = ((document.getElementById('jmName') || {}).value || '').trim() || (ar ? 'جمعية' : 'Circle');
+  const monthly = parseFloat((document.getElementById('jmMonthly') || {}).value);
+  const members = parseInt((document.getElementById('jmMembers') || {}).value, 10);
+  let pos = parseInt((document.getElementById('jmPosition') || {}).value, 10) || 1;
+  const startMonth = (document.getElementById('jmStart') || {}).value || curMonth();
+  if (!(monthly > 0)) { toast(ar ? 'اكتب مبلغ شهري صحيح' : 'Enter a valid monthly amount'); return; }
+  if (!(members >= 2)) { toast(ar ? 'عدد الأعضاء لازم 2 على الأقل' : 'At least 2 members'); return; }
+  if (pos < 1) pos = 1; if (pos > members) pos = members;
+  jameyaList().push({
+    id: uid(), name, monthly, members, position: pos, startMonth,
+    walletId: (document.getElementById('jmWallet') || {}).value || (state.wallets[0] || {}).id,
+    envelopeId: (document.getElementById('jmEnv') || {}).value || 'env_savings',
+    keepPaying: pos < members, // derived from the turn; kept for older saved circles
+    collectedMonth: null, paid: [], createdAt: Date.now(),
+  });
+  saveState(); closeSheet(); toast(ar ? 'اتضافت الجمعية' : 'Circle added'); nav('jameya');
+}
+function openJameyaDetail(id) {
+  const j = jameyaList().find(x => x.id === id); if (!j) return;
+  const ar = isArabic(), cur = state.settings.currency;
+  const paid = jameyaPaidMap(j);
+  const rows = jameyaActiveMonths(j).map(m => {
+    const p = paid[m];
+    const isNext = jameyaNextDue(j) === m;
+    return `<div class="list-row">
+      <div class="ico-badge">${p ? '✅' : (isNext ? '⏳' : '•')}</div>
+      <div class="mid"><div class="t1">${monthLabel(m)}${m === jameyaCollectMonth(j) ? ' 🎉' : ''}</div>
+        <div class="t2">${p ? (ar ? 'مدفوع' : 'paid') + ' ' + (p.date || '') : (isNext ? (ar ? 'المطلوب دلوقتي' : 'due now') : (ar ? 'لسه' : 'upcoming'))}</div></div>
+      ${p
+        ? `<button class="icon-btn" onclick="jameyaUnpay('${j.id}','${m}')" title="${ar ? 'تراجع' : 'undo'}">↩️</button>`
+        : `<button class="btn btn-outline btn-sm" onclick="jameyaPay('${j.id}','${m}')">${ar ? 'دفع' : 'Pay'}</button>`}
+    </div>`;
+  }).join('');
+  openSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-head"><h3>🔄 ${j.name}</h3><button class="icon-btn" onclick="closeSheet()">✕</button></div>
+    <div class="card" style="margin-bottom:10px;">
+      <div class="list-row"><div class="mid t1">${ar ? 'المبلغ الشهري' : 'Monthly'}</div><div class="amt neu">${fmt(j.monthly)} ${cur}</div></div>
+      <div class="list-row"><div class="mid t1">${ar ? 'هتقبض' : 'You collect'}</div><div class="amt pos">${fmt(jameyaPayout(j))} ${cur}</div></div>
+      <div class="list-row"><div class="mid t1">${ar ? 'ميعاد قبضك' : 'Your turn'}</div><div class="amt neu">${monthLabel(jameyaCollectMonth(j))}</div></div>
+      <div class="list-row"><div class="mid t1">${ar ? 'المتبقي عليك' : 'Left to pay'}</div><div class="amt neg">${fmt(jameyaRemaining(j))} ${cur}</div></div>
+      <div class="small-note" style="margin-top:6px;">${jameyaKeepsPaying(j)
+        ? (ar ? 'في أعضاء بعد دورك، فبتكمل دفع لحد آخر شهر.' : 'Members come after your turn, so you keep paying to the last month.')
+        : (ar ? 'إنت آخر واحد، فالجمعية بتخلص يوم ما تقبض.' : 'You are last, so the circle ends when you collect.')}</div>
+    </div>
+    <div class="card">${rows}</div>
+    <div class="btn-row" style="margin-top:10px;">
+      ${(!j.collectedMonth && jameyaCollectMonth(j) <= curMonth()) ? `<button class="btn btn-accent" style="flex:1;" onclick="jameyaCollect('${j.id}')">🎉 ${ar ? 'قبضت الجمعية' : 'I collected'}</button>` : ''}
+      <button class="btn btn-outline" style="flex:1;" onclick="deleteJameya('${j.id}')">🗑 ${ar ? 'حذف الجمعية' : 'Delete'}</button>
+    </div>
+    <div class="small-note" style="margin-top:8px;">${ar ? 'مسح الجمعية مش بيمسح الدفعات المسجلة في العمليات.' : 'Deleting the circle does not delete the payments already recorded.'}</div>
+  `);
+}
+function jameyaPay(id, month) {
+  const j = jameyaList().find(x => x.id === id); if (!j) return;
+  const ar = isArabic();
+  if (jameyaPaidMap(j)[month]) { toast(ar ? 'الشهر ده متسجل مدفوع' : 'That month is already paid'); return; }
+  const amount = Number(j.monthly) || 0;
+  const walletId = j.walletId || (state.wallets[0] || {}).id;
+  const envId = j.envelopeId || 'env_savings';
+  cashResolve(amount, walletId, function (paidCounts, changeCounts) {
+    const cashFields = (paidCounts && Object.keys(paidCounts).length) ? { cashPaid: paidCounts, cashChange: changeCounts || {} } : {};
+    if (cashFields.cashPaid) applyCashMovement(cashFields.cashPaid, cashFields.cashChange, +1);
+    const txId = uid();
+    state.transactions.push(Object.assign({
+      id: txId, type: 'expense', amount, envelopeId: envId, date: todayStr(), walletId,
+      description: (ar ? 'جمعية ' : 'Circle ') + j.name + ' — ' + monthLabel(month),
+      jameyaId: j.id, jameyaMonth: month, savingsPot: true, createdAt: Date.now(),
+    }, cashFields));
+    j.paid = (j.paid || []).concat([{ month: month, txId: txId, date: todayStr(), amount: amount }]);
+    saveState(); closeSheet(); render(); toast(ar ? 'اتسجل الدفع' : 'Payment recorded');
+  });
+}
+function jameyaUnpay(id, month) {
+  const j = jameyaList().find(x => x.id === id); if (!j) return;
+  const ar = isArabic();
+  const entry = jameyaPaidMap(j)[month];
+  if (!entry) return;
+  if (!confirm(ar ? 'ترجع الدفعة دي؟ هتتشال من العمليات كمان.' : 'Undo this payment? It is removed from transactions too.')) return;
+  const tr = state.transactions.find(t => t.id === entry.txId);
+  if (tr && tr.cashPaid) applyCashMovement(tr.cashPaid, tr.cashChange, -1);
+  state.transactions = state.transactions.filter(t => t.id !== entry.txId);
+  j.paid = (j.paid || []).filter(p => p.month !== month);
+  saveState(); closeSheet(); render(); toast(ar ? 'اتراجعت الدفعة' : 'Payment undone');
+}
+function jameyaCollect(id) {
+  const j = jameyaList().find(x => x.id === id); if (!j) return;
+  const ar = isArabic(), cur = state.settings.currency;
+  if (j.collectedMonth) { toast(ar ? 'مسجل إنك قبضت' : 'Already collected'); return; }
+  const amount = jameyaPayout(j);
+  const walletId = j.walletId || (state.wallets[0] || {}).id;
+  if (!confirm(ar ? `تقبض ${fmt(amount)} ${cur}؟ هتتسجل في العمليات كقبض جمعية مش دخل.` : `Collect ${fmt(amount)} ${cur}? It is recorded as a circle payout, not income.`)) return;
+  const finish = function (counts) {
+    const txId = uid();
+    state.transactions.push({
+      id: txId, type: 'jameyaPayout', amount: amount, walletId: walletId, date: todayStr(),
+      description: (ar ? 'قبض جمعية ' : 'Circle payout ') + j.name, jameyaId: j.id,
+      cashReceived: counts || null, createdAt: Date.now(),
+    });
+    if (counts && Object.keys(counts).length) applyCashMovement(counts, null, -1); // bills arrive
+    j.collectedMonth = curMonth(); j.collectedTxId = txId;
+    saveState(); closeSheet(); render(); toast(ar ? 'مبروك القبض 🎉' : 'Collected 🎉');
+  };
+  if (isCashWalletId(walletId)) askCashDenoms(amount, finish, true); else finish(null);
+}
+function deleteJameya(id) {
+  const ar = isArabic();
+  if (!confirm(ar ? 'تحذف الجمعية؟' : 'Delete this circle?')) return;
+  state.jameya = jameyaList().filter(x => x.id !== id);
+  saveState(); closeSheet(); nav('jameya'); toast(ar ? 'اتحذفت' : 'Deleted');
+}
+
+/* ============================== Cash denominations ============================== */
+// Shared stepper UI: used when money comes IN (allowance, جمعية payout) so the
+// bill breakdown stays right without editing it by hand later.
+function denSteppersHtml(counts, adjFn, maxMap) {
+  return DEFAULT_DENOMS.map(function (d) {
+    const n = (counts || {})[d] || 0;
+    const max = maxMap && maxMap[d] != null ? maxMap[d] : 999;
+    return `<div class="den-row"><div class="den-name">${denLabel(d)}</div>
+      <div class="stepper"><button type="button" class="step-btn" onclick="${adjFn}(${d},-1)">−</button>
+      <span class="step-val">${n}</span>
+      <button type="button" class="step-btn" onclick="${adjFn}(${d},1)" ${n >= max ? 'disabled' : ''}>+</button></div></div>`;
+  }).join('');
+}
+function askCashDenoms(amount, onDone, allowSkip) {
+  const ar = isArabic(), cur = state.settings.currency;
+  window.__denTarget = amount; window.__denPick = {}; window.__denDone = onDone;
+  openSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-head"><h3>💵 ${ar ? 'استلمت الفلوس إزاي؟' : 'How did you receive it?'}</h3><button class="icon-btn" onclick="closeSheet()">✕</button></div>
+    <p class="small-note" style="margin-bottom:10px;">${ar ? `المبلغ ${fmt(amount)} ${cur}. اختار الفئات اللي استلمتها عشان رصيد الفكة يفضل مظبوط.` : `${fmt(amount)} ${cur}. Pick the notes you received so the cash breakdown stays right.`}</p>
+    <div class="card" id="denRows">${denSteppersHtml({}, 'denAdj')}</div>
+    <div class="split-total" id="denSum" style="margin:10px 0;"></div>
+    <button class="btn btn-primary" onclick="denConfirm()">${t('save')}</button>
+    ${allowSkip ? `<button class="btn btn-outline" style="width:100%; margin-top:8px;" onclick="denSkip()">${ar ? 'من غير ما أحدد الفئات' : 'Skip the breakdown'}</button>` : ''}
+  `);
+  denRefresh();
+}
+function denAdj(d, delta) {
+  const pick = window.__denPick || (window.__denPick = {});
+  const n = Math.max(0, (pick[d] || 0) + delta);
+  if (n > 0) pick[d] = n; else delete pick[d];
+  denRefresh();
+}
+function denRefresh() {
+  const box = document.getElementById('denRows'); if (!box) return;
+  box.innerHTML = denSteppersHtml(window.__denPick || {}, 'denAdj');
+  const sum = sumCounts(window.__denPick || {});
+  const target = Number(window.__denTarget) || 0;
+  const el = document.getElementById('denSum'); if (!el) return;
+  const ar = isArabic(), cur = state.settings.currency;
+  const ok = Math.abs(sum - target) <= 0.13;
+  el.className = 'split-total ' + (ok ? 'ok' : 'bad');
+  el.innerHTML = ar
+    ? `اخترت ${fmt(sum)} ${cur} من ${fmt(target)} ${cur}${ok ? ' ✔' : ' — لازم يساووا المبلغ'}`
+    : `Picked ${fmt(sum)} ${cur} of ${fmt(target)} ${cur}${ok ? ' ✔' : ' — must equal the amount'}`;
+}
+function denConfirm() {
+  const sum = sumCounts(window.__denPick || {});
+  const target = Number(window.__denTarget) || 0;
+  if (Math.abs(sum - target) > 0.13) { toast(isArabic() ? 'مجموع الفئات مش مساوي للمبلغ' : 'The picked notes do not add up to the amount'); return; }
+  const cb = window.__denDone; closeSheet();
+  if (cb) cb(Object.assign({}, window.__denPick || {}));
+}
+function denSkip() { const cb = window.__denDone; closeSheet(); if (cb) cb(null); }
+
 /* ============================== INIT ============================== */
 window.__unlocked = false;
 document.addEventListener('DOMContentLoaded', () => {
@@ -2358,12 +3894,18 @@ document.addEventListener('DOMContentLoaded', () => {
       window.__unlocked = false;
       currentScreen = 'dashboard';
       render();
-      await hydrateStateFromCloud(user.uid); // then reconcile with Firestore
+      await hydrateStateFromCloud(user.uid); // then merge with Firestore
       render();
+      if (window.FB.onUserDataChange && !window.__liveSyncOn) {
+        window.__liveSyncOn = true;
+        window.FB.onUserDataChange(applyRemoteState);
+      }
       flushPendingReceipts(); // retry any receipts that couldn't upload last time (fire-and-forget)
     } else {
       window.__uid = null;
       state = freshState();
+      __lastSavedSnapshot = null;
+      __lastPushedJson = '';
       render();
     }
   });
@@ -2376,7 +3918,7 @@ function dayOfMonth() { return new Date().getDate(); }
 
 function projectedEndOfMonthBalance() {
   const av = availableMoney();
-  const exp = monthExpense(0);
+  const exp = monthSpendDaily(0);
   const dom = dayOfMonth();
   const dim = daysInCurrentMonth();
   const dailyRate = dom > 0 ? exp / dom : 0;
@@ -2391,7 +3933,7 @@ function savingsRate() {
 }
 function top5Categories() {
   const byCat = {};
-  monthTx(0).filter(t=>t.type==='expense').forEach(t => byCat[t.envelopeId] = (byCat[t.envelopeId]||0) + t.amount);
+  monthTx(0).filter(t=>t.type==='expense' && !isPotTx(t) && !isSubTx(t)).forEach(t => byCat[t.envelopeId] = (byCat[t.envelopeId]||0) + t.amount);
   return Object.entries(byCat).sort((a,b)=>b[1]-a[1]).slice(0,5);
 }
 
@@ -2415,6 +3957,15 @@ function renderAnalytics() {
       <div class="month-card"><div class="v">${fmt(proj.dailyRate)}</div><div class="l">${isAr?'متوسط صرف يومي':'Avg daily spend'}</div></div>
       <div class="month-card"><div class="v">${proj.daysLeft}</div><div class="l">${isAr?'أيام متبقية':'Days left'}</div></div>
     </div>
+
+    ${monthSubTotal(0) > 0 ? `
+    <div class="card">
+      <div class="list-row"><div class="ico-badge">🚍</div>
+        <div class="mid"><div class="t1">${isAr?'اشتراك مواصلات شهري':'Monthly transport subscription'}</div>
+        <div class="t2">${isAr?'منفصل عن صرفك اليومي — مش داخل في متوسط الصرف':'Kept apart from daily spending, so it does not skew the daily average'}</div></div>
+        <div class="amt neu">${fmt(monthSubTotal(0))} ${state.settings.currency}</div></div>
+    </div>` : ''}
+    ${jameyaList().length ? jameyaAnalyticsCard() : ''}
 
     <div class="section-head"><h2>${isAr?'أين يذهب المال أكثر؟':'Where does your money go?'}</h2>
       <button class="link" onclick="exportChartImg('analyticsCatChart','category-breakdown')">⬇️ PNG</button></div>
@@ -2510,19 +4061,24 @@ function drawAnalyticsCharts() {
   const grid = getComputedStyle(document.body).getPropertyValue('--line').trim() || '#E4E3DA';
   const base = { responsive: true, maintainAspectRatio: false, animation: { duration: 350 } };
   const axes = { x: { ticks: { color: ink }, grid: { color: grid } }, y: { beginAtZero: true, ticks: { color: ink }, grid: { color: grid } } };
-  const nameOf = id => getEnvelope(id) ? envLabel(getEnvelope(id)) : id;
+  const nameOf = id => id === '__sub'
+    ? (state.settings.language === 'ar' ? 'اشتراك مواصلات' : 'Transport subscription')
+    : (getEnvelope(id) ? envLabel(getEnvelope(id)) : id);
 
   // 1) where does money go
   const byCat = {};
-  monthTx(0).filter(x => x.type === 'expense').forEach(x => byCat[x.envelopeId] = (byCat[x.envelopeId] || 0) + x.amount);
+  monthTx(0).filter(x => x.type === 'expense' && !isPotTx(x)).forEach(x => {
+    const key = isSubTx(x) ? '__sub' : x.envelopeId;
+    byCat[key] = (byCat[key] || 0) + x.amount;
+  });
   if (Object.keys(byCat).length === 0) chartEmpty('analyticsCatChart');
   else mountChart('analyticsCatChart', { type: 'pie', data: { labels: Object.keys(byCat).map(nameOf), datasets: [{ data: Object.values(byCat), backgroundColor: chartColors() }] },
     options: Object.assign({}, base, { plugins: { legend: { position: 'bottom', labels: { color: ink, boxWidth: 12, font: { size: 11 } } } } }) });
 
   // 2) this month vs last month
   const cur = {}, last = {};
-  monthTx(0).filter(x => x.type === 'expense').forEach(x => cur[x.envelopeId] = (cur[x.envelopeId] || 0) + x.amount);
-  monthTx(1).filter(x => x.type === 'expense').forEach(x => last[x.envelopeId] = (last[x.envelopeId] || 0) + x.amount);
+  monthTx(0).filter(x => x.type === 'expense' && !isPotTx(x)).forEach(x => { const k = isSubTx(x) ? '__sub' : x.envelopeId; cur[k] = (cur[k] || 0) + x.amount; });
+  monthTx(1).filter(x => x.type === 'expense' && !isPotTx(x)).forEach(x => { const k = isSubTx(x) ? '__sub' : x.envelopeId; last[k] = (last[k] || 0) + x.amount; });
   const ids = [...new Set([...Object.keys(cur), ...Object.keys(last)])];
   if (ids.length === 0) chartEmpty('analyticsCompareChart');
   else mountChart('analyticsCompareChart', { type: 'bar', data: { labels: ids.map(nameOf), datasets: [
@@ -2793,15 +4349,25 @@ function renderOwedToYou() {
     </div>
     <div class="fab-row"><button class="btn btn-primary" onclick="openAddOwedSheet()">➕ ${t('addOwed')}</button></div>
     ${items.length === 0 ? emptyState('🤝', t('noOwed'), t('addFirst')) :
-      `<div class="card">${items.map(o => `
+      `<div class="card">${items.map(o => {
+        const left = owedRemaining(o);
+        const partial = (Number(o.paidAmount) || 0) > 0 && !o.returned;
+        const late = o.dueDate && !o.returned && o.dueDate < todayStr();
+        const soon = o.dueDate && !o.returned && !late && o.dueDate <= addDaysStr(3);
+        return `
         <div class="list-row" style="${o.returned?'opacity:.5;':''}">
-          <div class="ico-badge">🤝</div>
-          <div class="mid"><div class="t1">${o.person}</div><div class="t2">${o.date}${o.note ? ' · '+o.note : ''}</div></div>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <div class="amt ${o.returned?'neu':'pos'}">${money(o.amount)}</div>
-            ${!o.returned ? `<button class="btn btn-outline btn-sm" onclick="markOwedReturned('${o.id}')">✅</button>` : `<span class="badge paid">${isAr?'رجع':'Done'}</span>`}
+          <div class="ico-badge">${late ? '⏰' : '🤝'}</div>
+          <div class="mid">
+            <div class="t1">${escAttr(o.person)}</div>
+            <div class="t2">${o.date}${o.sourceName ? ' · ' + (isAr ? 'من ' : 'from ') + escAttr(o.sourceName) : ''}${o.dueDate ? ' · ' + (isAr ? 'الميعاد ' : 'due ') + o.dueDate : ''}${partial ? ' · ' + (isAr ? 'استلمت ' : 'got ') + money(o.amount - left) : ''}${o.note && (!o.sourceName || o.note.indexOf(o.sourceName) === -1) ? ' · ' + escAttr(o.note) : ''}</div>
+            ${late ? `<div class="small-note" style="color:var(--bad);">${isAr ? 'فات الميعاد' : 'past the date'}</div>` : ''}
+            ${soon ? `<div class="small-note" style="color:var(--accent-2);">${isAr ? 'الميعاد قرب' : 'due soon'}</div>` : ''}
           </div>
-        </div>`).join('')}</div>`}
+          <div style="display:flex;align-items:center;gap:8px;">
+            <div class="amt ${o.returned?'neu':'pos'}">${money(left)}</div>
+            ${!o.returned ? `<button class="btn btn-outline btn-sm" onclick="openOwedRepaySheet('${o.id}')">${isAr ? 'استلمت' : 'Got it'}</button>` : `<span class="badge paid">${isAr?'رجع':'Done'}</span>`}
+          </div>
+        </div>`; }).join('')}</div>`}
   `;
 }
 function openAddOwedSheet() {
@@ -2811,7 +4377,13 @@ function openAddOwedSheet() {
     <div class="form-group"><label>${t('owedPerson')}</label><input type="text" id="owPerson" placeholder="${state.settings.language==='ar'?'اسم الشخص':'Person name'}"></div>
     <div class="form-group"><label>${t('owedAmount')}</label><input type="number" id="owAmount" placeholder="0"></div>
     <div class="form-group"><label>${t('owedDate')}</label><input type="date" id="owDate" value="${todayStr()}"></div>
+    <div class="form-group"><label>${state.settings.language==='ar'?'اتفقتم يرجعوا إمتى؟':'When should they pay back?'} <span class="small-note">(${state.settings.language==='ar'?'اختياري':'optional'})</span></label><input type="date" id="owDue"></div>
     <div class="form-group"><label>${t('owedNote')}</label><input type="text" id="owNote" placeholder="${state.settings.language==='ar'?'اختياري':'Optional'}"></div>
+    <label class="card" style="display:flex; align-items:center; justify-content:space-between; gap:10px; cursor:pointer; margin-bottom:12px;">
+      <span><div class="t1" style="font-weight:800; font-size:13.5px;">${state.settings.language==='ar'?'فكرني':'Remind me'}</div>
+      <div class="small-note">${state.settings.language==='ar'?'تنبيه لما الميعاد يقرب أو يعدي':'Alert when the date nears or passes'}</div></span>
+      <input type="checkbox" id="owRemind" checked style="width:20px; height:20px;">
+    </label>
     <button class="btn btn-primary" onclick="saveOwed()">${t('save')}</button>
   `);
 }
@@ -2823,13 +4395,14 @@ function saveOwed() {
   if (!person) { toast(state.settings.language==='ar'?'اكتب اسم الشخص':'Enter a name'); return; }
   if (amount <= 0) { toast(state.settings.language==='ar'?'اكتب مبلغ صحيح':'Enter a valid amount'); return; }
   state.owedToYou = state.owedToYou || [];
-  state.owedToYou.push({ id: uid(), person, amount, date, note, returned: false });
+  const dueDate = (document.getElementById('owDue') || {}).value || null;
+  const remind = !!(document.getElementById('owRemind') || {}).checked;
+  state.owedToYou.push({ id: uid(), person, amount, date, note, dueDate, remind, paidAmount: 0, returned: false, payments: [] });
   saveState(); closeSheet(); toast(t('savedSuccess')); render();
 }
-function markOwedReturned(id) {
-  const o = (state.owedToYou || []).find(x => x.id === id);
-  if (o) { o.returned = true; saveState(); toast(t('savedSuccess')); render(); }
-}
+// Kept for compatibility: marking money as returned ALWAYS goes through the receive sheet now,
+// because the cash has to land in a wallet. Marking it returned silently used to lose the money.
+function markOwedReturned(id) { openOwedRepaySheet(id); }
 
 /* ============================== UPCOMING MONEY ============================== */
 function renderUpcoming() {
@@ -2911,6 +4484,7 @@ function fireDueReminders(force) {
 }
 function scheduleReminderCheck() {
   fireDueReminders(false);
+  checkBudgetCrossings();
   setInterval(() => fireDueReminders(false), 6 * 60 * 60 * 1000); // re-check every 6h while app is open
 }
 
@@ -2986,6 +4560,7 @@ function renderCashManager() {
       <div class="amount">${fmt(cashTotal())} ${cur}</div>
       <div class="small-note" style="color:#F5FBF8; opacity:.8;">${ar ? 'كل ما تصرف كاش وتسجّل اللي دفعته والباقي، الفئات هنا بتتحدّث لوحدها.' : 'When you log a cash expense with what you paid and the change, these counts update automatically.'}</div>
     </div>
+    ${cashReconcileHtml()}
     <div class="card">
       ${rows.length === 0 ? emptyState('💵', t('noDenominations'), '') : rows.map(r => `
         <div class="list-row">
@@ -3358,6 +4933,9 @@ function renderTransportRoutes() {
     <div class="btn-row" style="margin-bottom:12px;">
       <button class="btn btn-primary" onclick="openRouteSheet()">➕ ${t('addRoute')}</button>
       <button class="btn btn-outline" onclick="openCatsSheet()">🗂 ${ar ? 'الأقسام' : 'Categories'}</button>
+    </div>
+    <div class="btn-row" style="margin-bottom:12px;">
+      <button class="btn btn-outline" style="flex:1;" onclick="openTransportSubSheet()">🎫 ${ar ? 'اشتراك شهري' : 'Monthly subscription'}</button>
     </div>
     ${cats.length ? `<div class="filter-chips"><div class="chip ${flt === 'all' ? 'selected' : ''}" onclick="window.__trCat='all'; render();">${t('all') || (ar ? 'الكل' : 'All')}</div>
       ${cats.map(c => `<div class="chip ${flt === c.id ? 'selected' : ''}" onclick="window.__trCat='${c.id}'; render();">${c.icon} ${escAttr(c.name)}</div>`).join('')}

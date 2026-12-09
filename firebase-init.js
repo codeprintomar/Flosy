@@ -25,6 +25,8 @@ import {
   doc,
   getDoc,
   setDoc,
+  deleteDoc,
+  onSnapshot,
 } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
 // NOTE: Firebase Storage is intentionally not used (Spark plan doesn't need
 // it) — receipt photos are handled by supabase-init.js / window.SB instead.
@@ -150,9 +152,53 @@ window.FB = {
     return snap.exists() ? snap.data() : null;
   },
 
-  /** Overwrite this user's saved app state in Firestore. */
+  /** Write this user's app state to Firestore (the doc holds a mergeable snapshot). */
   async saveUserData(uid, data) {
     return setDoc(doc(db, "users", uid), data);
+  },
+
+  /* ---------- Receipt photos (Firestore, not Storage) ----------
+     Firebase Storage needs the Blaze plan (bank card). Receipt photos are
+     downscaled in the browser and stored as one small document each under
+     users/{uid}/receipts/{transactionId}, so they never bloat the main doc
+     and never hit the 1 MiB document limit. Rules must allow the owner
+     (see firestore.rules). */
+
+  /** Save a receipt image (already compressed to a data URL) for one transaction. */
+  async saveReceipt(uid, transactionId, payload) {
+    return setDoc(doc(db, "users", uid, "receipts", transactionId), payload);
+  },
+
+  /** Load a receipt's data URL, or null. */
+  async loadReceipt(uid, transactionId) {
+    const snap = await getDoc(doc(db, "users", uid, "receipts", transactionId));
+    return snap.exists() ? snap.data() : null;
+  },
+
+  /** Delete a receipt image. */
+  async deleteReceipt(uid, transactionId) {
+    return deleteDoc(doc(db, "users", uid, "receipts", transactionId));
+  },
+
+  /**
+   * Live updates: cb(data) fires whenever users/{uid} changes, including our own
+   * writes coming back. The app ignores echoes itself. Returns an unsubscribe fn.
+   */
+  onUserDataChange(cb) {
+    const u = auth.currentUser;
+    if (!u) return function () {};
+    return onSnapshot(
+      doc(db, "users", u.uid),
+      (snap) => {
+        if (!snap.exists()) return;
+        if (snap.metadata && snap.metadata.fromCache) return; // local cache echo
+        try { cb(snap.data()); } catch (e) { console.error("onUserDataChange handler failed", e); }
+      },
+      (err) => {
+        // e.g. permission-denied when the rules are not deployed yet
+        window.__syncError = err && (err.code || err.message) || "snapshot-error";
+      }
+    );
   },
 };
 

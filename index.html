@@ -10,12 +10,12 @@
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Flosy"><text y=%22.9em%22 font-size=%2290%22>💰</text></svg>">
+<meta name="apple-mobile-web-app-title" content="Flosy">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.4/chart.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.2/jspdf.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
 :root{
@@ -198,6 +198,8 @@ body[dir="rtl"] .hero .amount{text-align:right;}
 .form-group{margin-bottom:13px;}
 .form-group label{display:block; font-size:12.5px; font-weight:700; color:var(--ink-soft); margin-bottom:5px;}
 .form-group input[type=text], .form-group input[type=number], .form-group input[type=date],
+.form-group input[type=password], .form-group input[type=email], .form-group input[type=tel],
+.form-group input[type=search],
 .form-group select, .form-group textarea{
   width:100%; padding:12px 13px; border-radius:12px; border:1.5px solid var(--line);
   background:var(--paper); color:var(--ink); font-size:14.5px; outline:none;
@@ -317,6 +319,20 @@ h2.page-title{font-size:19px; font-weight:900; margin:6px 0 14px;}
 .den-row{display:flex; align-items:center; justify-content:space-between; padding:6px 0; border-bottom:1px dashed var(--line);}
 .den-row:last-of-type{border-bottom:none;}
 .den-name{font-size:13px; font-weight:700;}
+
+/* ---------- Quick actions (was missing) ---------- */
+.quick-add-grid{display:grid; grid-template-columns:repeat(2, 1fr); gap:10px;}
+.quick-add-btn{
+  display:flex; flex-direction:column; align-items:flex-start; gap:4px;
+  padding:12px 13px; border-radius:var(--radius-m); border:1.5px solid var(--line);
+  background:var(--paper-raised); box-shadow:var(--shadow); cursor:pointer;
+  font-family:inherit; text-align:start; color:var(--ink); width:100%;
+  transition:transform .12s ease, border-color .12s ease;
+}
+.quick-add-btn:active{transform:scale(.97); border-color:var(--primary-2);}
+.quick-add-btn .qa-icon{font-size:19px; line-height:1;}
+.quick-add-btn .qa-label{font-size:13.5px; font-weight:800;}
+.quick-add-btn .qa-amount{font-size:12px; font-weight:700; color:var(--ink-soft);}
 </style>
 </head>
 <body dir="rtl">
@@ -324,7 +340,7 @@ h2.page-title{font-size:19px; font-weight:900; margin:6px 0 14px;}
 <div class="toast" id="toast"></div>
 <div class="overlay" id="overlay"><div class="sheet" id="sheet"></div></div>
 <script type="module" src="firebase-init.js"></script>
-<script type="module" src="supabase-init.js"></script>
+<script type="module" src="receipts.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
