@@ -1,5 +1,5 @@
 /* =========================================================================
-   Flosy — Student Money Manager (v1.4)
+   Flosy — Student Money Manager (v1.5)
    Firebase Auth for the account, Firestore for the data (users/{uid}), with a
    merge-safe sync engine and a local cache so the app opens instantly and keeps
    working offline. Receipt photos live in users/{uid}/receipts/{txId}.
@@ -1069,7 +1069,7 @@ function txRowHtml(tr) {
   const sign = isReimb ? 'neu' : (tr.type === 'income' || tr.type === 'jameyaPayout') ? 'pos' : (tr.type === 'expense' || tr.type === 'goalSave') ? 'neg' : 'neu';
   const amt = isReimb ? `+${fmt(tr.amount)}` : (tr.type === 'income' || tr.type === 'jameyaPayout') ? `+${fmt(tr.amount)}` : (tr.type === 'expense' || tr.type === 'goalSave') ? `-${fmt(tr.amount)}` : fmt(tr.amount);
   return `
-  <div class="list-row">
+  <div class="list-row" onclick="openTxDetail('${tr.id}')" style="cursor:pointer;">
     <div class="ico-badge">${txIcon(tr)}</div>
     <div class="mid"><div class="t1">${txTitle(tr)}</div><div class="t2">${tr.date}${tr.walletId? ' · '+walLabel(getWallet(tr.walletId)||{}):''}${tr.cashReceived && Object.keys(tr.cashReceived).length ? ' · 💵 '+denSummary(tr.cashReceived) : ''}</div></div>
     <div class="amt ${sign}">${amt} ${state.settings.currency}</div>
@@ -2140,20 +2140,291 @@ function txRowHtmlEditable(tr) {
 function openTxDetail(id) {
   const tr = state.transactions.find(x=>x.id===id);
   if (!tr) return;
+  const ar = isArabic();
+  const linked = txLinkedLabel(tr);
+  const env = tr.envelopeId ? getEnvelope(tr.envelopeId) : null;
+  const wal = tr.walletId ? getWallet(tr.walletId) : null;
   openSheet(`
     <div class="sheet-handle"></div>
     <div class="sheet-head"><h3>${txTitle(tr)}</h3><button class="icon-btn" onclick="closeSheet()">✕</button></div>
     <div class="card">
       <div class="list-row"><div class="mid t1">${t('amount')}</div><div class="amt neu">${money(tr.amount)}</div></div>
       <div class="list-row"><div class="mid t1">${t('date')}</div><div class="amt neu">${tr.date}</div></div>
+      ${env ? `<div class="list-row"><div class="mid t1">${t('category')}</div><div class="amt neu">${env.icon} ${envLabel(env)}</div></div>` : ''}
+      ${wal ? `<div class="list-row"><div class="mid t1">${t('wallet')}</div><div class="amt neu">${wal.icon} ${walLabel(wal)}</div></div>` : ''}
       ${tr.note ? `<div class="list-row"><div class="mid t1">${t('note')}</div><div class="amt neu">${tr.note}</div></div>` : ''}
-      ${tr.cashPaid ? `<div class="list-row"><div class="mid t1">💵 ${isArabic()?'دفعت':'Paid with'}</div><div class="amt neu" style="font-size:12px;">${denSummary(tr.cashPaid)}</div></div>` : ''}
+      ${tr.cashPaid ? `<div class="list-row"><div class="mid t1">💵 ${ar?'دفعت':'Paid with'}</div><div class="amt neu" style="font-size:12px;">${denSummary(tr.cashPaid)}</div></div>` : ''}
       ${tr.cashChange && Object.keys(tr.cashChange).length ? `<div class="list-row"><div class="mid t1">↩️ ${t('change')}</div><div class="amt neu" style="font-size:12px;">${denSummary(tr.cashChange)}</div></div>` : ''}
+      ${linked ? `<div class="small-note" style="padding:8px 4px;">${linked}</div>` : ''}
       <div id="txReceiptArea">${receiptAreaPlaceholder(tr)}</div>
     </div>
-    <button class="btn btn-danger" onclick="deleteTx('${id}')">🗑️ ${t('delete')}</button>
+    <div class="btn-row">
+      <button class="btn btn-outline" style="flex:1;" onclick="openEditTx('${id}')">✏️ ${t('edit')}</button>
+      <button class="btn btn-danger" style="flex:1;" onclick="deleteTx('${id}')">🗑️ ${t('delete')}</button>
+    </div>
   `);
   refreshTxReceiptArea(id);
+}
+
+/* ====================== Edit / delete any transaction (V15) ======================
+   Every row in the ledger can be edited or deleted, including the rows other screens
+   create: a lesson payment, a book payment, a جمعية instalment or payout, a recurring
+   expense, a savings goal movement, and money someone owes you. Editing keeps the
+   record that created the row in step with it; deleting unwinds that link instead of
+   leaving it pointing at a transaction that no longer exists.
+   =============================================================================== */
+function txLinkedLabel(tr) {
+  const ar = isArabic();
+  if (tr.lessonId) { const l = state.lessons.find(x => x.id === tr.lessonId); return (ar ? '🔗 دفعة درس' : '🔗 Lesson payment') + (l ? ' — ' + l.subject : ''); }
+  if (tr.bookId) { const b = state.books.find(x => x.id === tr.bookId); return (ar ? '🔗 دفعة كتاب' : '🔗 Book payment') + (b ? ' — ' + b.name : ''); }
+  if (tr.recurringId) { const r = (state.recurring || []).find(x => x.id === tr.recurringId); return (ar ? '🔗 مصروف متكرر' : '🔗 Recurring expense') + (r ? ' — ' + r.name : ''); }
+  if (tr.jameyaId) {
+    const j = jameyaList().find(x => x.id === tr.jameyaId);
+    const kind = tr.type === 'jameyaPayout' ? (ar ? '🔗 قبض جمعية' : '🔗 Circle payout') : (ar ? '🔗 دفعة جمعية' : '🔗 Circle payment');
+    return kind + (j ? ' — ' + j.name : '');
+  }
+  if (tr.goalId) { const g = state.savingsGoals.find(x => x.id === tr.goalId); return (ar ? '🔗 هدف توفير' : '🔗 Savings goal') + (g ? ' — ' + g.name : ''); }
+  if (tr.receivableId) { const o = (state.owedToYou || []).find(x => x.id === tr.receivableId); return (ar ? '🔗 استلام من ' : '🔗 Received from ') + (o ? o.person : ''); }
+  const owed = (state.owedToYou || []).find(x => x.linkedTxId === tr.id);
+  if (owed) return (ar ? '🔗 المفروض ترجع من ' : '🔗 To be paid back by ') + owed.person;
+  return '';
+}
+// A جمعية payout is members × monthly, the circle's own maths, so its amount is set by
+// the circle screen. Everything else can be corrected here.
+function txAmountLocked(tr) {
+  return tr.type === 'jameyaPayout';
+}
+// A savings deposit is recorded as two rows (the expense out of the wallet + the goal
+// movement). They are edited and deleted together so the goal never drifts.
+function goalPairOf(tr) {
+  if (!tr.goalId) return null;
+  const near = (a, b) => Math.abs((Number(a) || 0) - (Number(b) || 0)) < 0.005;
+  const close = (a, b) => Math.abs((Number(a) || 0) - (Number(b) || 0)) < 15000;
+  const others = state.transactions.filter(x => x !== tr && x.goalId === tr.goalId && near(x.amount, tr.amount) && close(x.createdAt, tr.createdAt));
+  if (tr.type === 'expense') return others.find(x => x.type === 'goalSave') || null;
+  if (tr.type === 'goalSave') return others.find(x => x.type === 'expense') || null;
+  return null;
+}
+function openEditTx(id) {
+  const tr = state.transactions.find(x => x.id === id);
+  if (!tr) return;
+  const ar = isArabic();
+  const locked = txAmountLocked(tr);
+  const linked = txLinkedLabel(tr);
+  const noteLabel = tr.type === 'expense' ? t('description') : t('note');
+  const noteValue = tr.type === 'expense' ? (tr.description || '') : (tr.note || '');
+  const envChips = tr.type === 'expense' ? `
+    <div class="form-group"><label>${t('category')}</label>
+      <div class="chip-select">${state.envelopes.map(e=>`<div class="chip ${e.id===tr.envelopeId?'selected':''}" data-env="${e.id}" onclick="selectChip(this)">${e.icon} ${envLabel(e)}</div>`).join('')}</div>
+    </div>` : '';
+  const walletSel = tr.walletId ? `
+    <div class="form-group"><label>${t('wallet')}</label>
+      <select id="etWallet">${state.wallets.map(w=>`<option value="${w.id}" ${w.id===tr.walletId?'selected':''}>${w.icon} ${walLabel(w)} (${money(walletBalance(w.id))})</option>`).join('')}</select>
+    </div>` : '';
+  const walletTransferSel = tr.type === 'walletTransfer' ? `
+    <div class="form-group"><label>${t('fromWallet')}</label>
+      <select id="etWalFrom">${state.wallets.map(w=>`<option value="${w.id}" ${w.id===tr.fromWalletId?'selected':''}>${w.icon} ${walLabel(w)}</option>`).join('')}</select>
+    </div>
+    <div class="form-group"><label>${t('toWallet')}</label>
+      <select id="etWalTo">${state.wallets.map(w=>`<option value="${w.id}" ${w.id===tr.toWalletId?'selected':''}>${w.icon} ${walLabel(w)}</option>`).join('')}</select>
+    </div>` : '';
+  const envTransferSel = tr.type === 'envelopeTransfer' ? `
+    <div class="form-group"><label>${t('fromEnvelope')}</label>
+      <select id="etEnvFrom">${state.envelopes.map(e=>`<option value="${e.id}" ${e.id===tr.fromEnvelopeId?'selected':''}>${e.icon} ${envLabel(e)}</option>`).join('')}</select>
+    </div>
+    <div class="form-group"><label>${t('toEnvelope')}</label>
+      <select id="etEnvTo">${state.envelopes.map(e=>`<option value="${e.id}" ${e.id===tr.toEnvelopeId?'selected':''}>${e.icon} ${envLabel(e)}</option>`).join('')}</select>
+    </div>` : '';
+  const splitRows = (tr.type === 'income' && (tr.allocations || []).length) ? `
+    <div class="form-group"><label>${t('allocationTitle')}</label>
+      <div id="etSplitRows">${tr.allocations.map(al => `
+        <div class="split-row">
+          <select>${state.envelopes.map(e=>`<option value="${e.id}" ${e.id===al.envelopeId?'selected':''}>${e.icon} ${envLabel(e)}</option>`).join('')}</select>
+          <input type="number" value="${al.amount}">
+        </div>`).join('')}</div>
+      <div class="small-note" style="margin-top:6px;">${ar ? 'لو غيرت المبلغ، خلي مجموع التقسيم يساويه.' : 'If you change the amount, keep the split total equal to it.'}</div>
+    </div>` : '';
+  openSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-head"><h3>✏️ ${ar ? 'تعديل العملية' : 'Edit transaction'}</h3><button class="icon-btn" onclick="openTxDetail('${id}')">✕</button></div>
+    <div class="form-group"><label>${t('amount')}</label>
+      <input type="number" inputmode="decimal" id="etAmount" value="${tr.amount}" ${locked?'disabled':''}>
+      ${locked ? `<div class="small-note" style="margin-top:6px;">${ar ? 'المبلغ ده بيطلع من الجمعية نفسها (المبلغ الشهري × عدد الأعضاء)، فمش بيتعدل من هنا — عدل الشهرية في شاشة الجمعية لو محتاج. التاريخ ينفع.' : 'This amount is the circle\'s own maths (monthly × members), so it is not editable here — change the monthly in the circle screen if you need to. The date is editable.'}</div>` : ''}
+    </div>
+    <div class="form-group"><label>${t('date')}</label><input type="date" id="etDate" value="${tr.date || todayStr()}"></div>
+    <div class="form-group"><label>${noteLabel}</label><input type="text" id="etNote" value="${escAttr(noteValue)}"></div>
+    ${envChips}${walletSel}${walletTransferSel}${envTransferSel}${splitRows}
+    ${linked ? `<div class="small-note" style="margin-bottom:10px;">${linked} — ${ar ? 'التعديل هنا بيمشي على السجل المربوط كمان.' : 'the linked record is updated too.'}</div>` : ''}
+    ${tr.cashPaid ? `<div class="small-note" style="margin-bottom:10px;">💵 ${ar ? 'الفكة المسجلة (' + denSummary(tr.cashPaid) + ') هتتشال لو غيرت المبلغ.' : 'The recorded cash notes (' + denSummary(tr.cashPaid) + ') are cleared if you change the amount.'}</div>` : ''}
+    <button class="btn btn-primary" onclick="saveEditTx('${id}')">${t('save')}</button>
+  `);
+}
+// Keeps whatever screen created this row in step with the edit.
+function syncLinkedToTx(tr, oldAmount) {
+  if (tr.lessonId) {
+    const l = state.lessons.find(x => x.id === tr.lessonId);
+    if (l) { l.paidAmount = tr.amount; l.paidDate = tr.date; if (tr.walletId) l.walletId = tr.walletId; }
+  }
+  if (tr.bookId) {
+    const b = state.books.find(x => x.id === tr.bookId);
+    if (b) {
+      b.paid = tr.amount;
+      b.status = tr.amount >= (Number(b.expectedPrice) || 0) ? 'paid' : (tr.amount > 0 ? 'partial' : 'pending');
+      if (tr.walletId) b.walletId = tr.walletId;
+    }
+  }
+  if (tr.recurringId) {
+    const r = (state.recurring || []).find(x => x.id === tr.recurringId);
+    const entry = r && Array.isArray(r.paid) ? r.paid.find(p => p.txId === tr.id) : null;
+    if (entry) { entry.amount = tr.amount; entry.date = tr.date; }
+  }
+  if (tr.jameyaId && tr.type === 'expense') {
+    const j = jameyaList().find(x => x.id === tr.jameyaId);
+    const entry = j && Array.isArray(j.paid) ? j.paid.find(p => p.txId === tr.id) : null;
+    if (entry) { entry.amount = tr.amount; entry.date = tr.date; }
+  }
+  if (tr.type === 'reimbursement' && tr.receivableId) {
+    const o = (state.owedToYou || []).find(x => x.id === tr.receivableId);
+    if (o) {
+      o.paidAmount = Math.max(0, Math.round(((Number(o.paidAmount) || 0) + (tr.amount - oldAmount)) * 100) / 100);
+      o.returned = o.paidAmount >= (Number(o.amount) || 0) - 0.13;
+      if (!o.returned) delete o.returnedDate;
+    }
+  }
+  const owed = (state.owedToYou || []).find(x => x.linkedTxId === tr.id);
+  if (owed) {
+    owed.amount = Math.max(Number(owed.paidAmount) || 0, tr.amount);
+    owed.returned = (Number(owed.paidAmount) || 0) >= owed.amount - 0.13;
+  }
+}
+function saveEditTx(id) {
+  const tr = state.transactions.find(x => x.id === id);
+  if (!tr) return;
+  const ar = isArabic();
+  const locked = txAmountLocked(tr);
+  const before = Object.assign({}, tr);
+  const oldAmount = Number(tr.amount) || 0;
+  const goalPair = tr.goalId ? goalPairOf(tr) : null;
+  let amount = oldAmount;
+  if (!locked) {
+    amount = parseFloat((document.getElementById('etAmount') || {}).value);
+    if (!(amount > 0)) { toast(ar ? 'اكتب مبلغ صحيح' : 'Enter a valid amount'); return; }
+  }
+  const date = (document.getElementById('etDate') || {}).value || tr.date || todayStr();
+  const noteEl = document.getElementById('etNote');
+  const noteVal = noteEl ? noteEl.value : null;
+  if (tr.type === 'expense') {
+    const chip = document.querySelector('#sheet .chip.selected');
+    if (chip && chip.dataset.env) tr.envelopeId = chip.dataset.env;
+  }
+  const wSel = document.getElementById('etWallet');
+  if (wSel) tr.walletId = wSel.value;
+  if (tr.type === 'walletTransfer') {
+    const f = document.getElementById('etWalFrom'), to = document.getElementById('etWalTo');
+    if (!f || !to) return;
+    if (f.value === to.value) { toast(ar ? 'اختار محفظتين مختلفتين' : 'Choose two different wallets'); return; }
+    tr.fromWalletId = f.value; tr.toWalletId = to.value;
+  }
+  if (tr.type === 'envelopeTransfer') {
+    const f = document.getElementById('etEnvFrom'), to = document.getElementById('etEnvTo');
+    if (!f || !to) return;
+    if (f.value === to.value) { toast(ar ? 'اختار قسمين مختلفين' : 'Choose two different envelopes'); return; }
+    tr.fromEnvelopeId = f.value; tr.toEnvelopeId = to.value;
+  }
+  if (tr.type === 'income') {
+    const rows = document.querySelectorAll('#etSplitRows .split-row');
+    if (rows.length) {
+      const out = []; let sum = 0;
+      rows.forEach(r => {
+        const envId = r.querySelector('select').value;
+        const a = parseFloat(r.querySelector('input').value) || 0;
+        if (a > 0) { out.push({ envelopeId: envId, amount: a }); sum += a; }
+      });
+      if (out.length && Math.abs(sum - amount) > 0.005) { toast(t('mustEqualAmount')); return; }
+      tr.allocations = out;
+    }
+  }
+  tr.amount = amount;
+  tr.date = date;
+  if (noteVal != null) { if (tr.type === 'expense') tr.description = noteVal; else tr.note = noteVal; }
+  // A savings movement is two rows and the goal's own balance: all three move together.
+  const goalDelta = Math.round((amount - oldAmount) * 100) / 100;
+  if (goalDelta && tr.goalId) {
+    if (goalPair) { goalPair.amount = amount; goalPair.date = date; }
+    const g = state.savingsGoals.find(x => x.id === tr.goalId);
+    if (g) {
+      const sign = tr.type === 'goalWithdraw' ? -1 : 1;
+      g.current = Math.max(0, Math.round(((Number(g.current) || 0) + sign * goalDelta) * 100) / 100);
+    }
+  }
+  // The bill/coin breakdown only describes the old amount, so it goes with it.
+  let cashCleared = false;
+  if (tr.cashPaid && Math.abs(amount - oldAmount) > 0.005) {
+    applyCashMovement(tr.cashPaid, tr.cashChange, -1);
+    delete tr.cashPaid; delete tr.cashChange; cashCleared = true;
+  }
+  recalcEnvelopeBalances();
+  if (tr.type === 'envelopeTransfer') {
+    const f = getEnvelope(tr.fromEnvelopeId);
+    if (f && f.balance < -0.005) {
+      Object.keys(tr).forEach(k => { if (!(k in before)) delete tr[k]; });
+      Object.assign(tr, before);
+      recalcEnvelopeBalances();
+      toast(t('notEnoughBalance'));
+      return;
+    }
+  }
+  syncLinkedToTx(tr, oldAmount);
+  saveState(); closeSheet(); render();
+  toast(cashCleared
+    ? (ar ? 'اتحفظ ✓ — الفكة اتشالت لأن المبلغ اتغير' : 'Saved ✓ — the cash notes were cleared because the amount changed')
+    : t('savedSuccess'));
+}
+// Removes one transaction and unwinds whatever was pointing at it.
+function removeTxRecord(tr) {
+  if (!tr) return;
+  if (tr.cashPaid) applyCashMovement(tr.cashPaid, tr.cashChange, -1); // the bills/coins come back
+  if (tr.receiptPath && window.SB) { try { window.SB.deleteReceipt(tr.receiptPath); } catch (e) { /* non-fatal */ } }
+  if (tr.receiptPendingLocal) { try { deletePendingReceipt(tr.id); } catch (e) { /* IndexedDB unavailable */ } }
+  if (tr.lessonId) {
+    const l = state.lessons.find(x => x.id === tr.lessonId);
+    if (l && l.status === 'paid') { l.status = 'pending'; delete l.paidAmount; delete l.paidDate; }
+  }
+  if (tr.bookId) {
+    const b = state.books.find(x => x.id === tr.bookId);
+    if (b) { b.paid = 0; b.status = 'pending'; }
+  }
+  if (tr.recurringId) {
+    const r = (state.recurring || []).find(x => x.id === tr.recurringId);
+    if (r && Array.isArray(r.paid)) r.paid = r.paid.filter(p => p.txId !== tr.id);
+  }
+  if (tr.jameyaId) {
+    const j = jameyaList().find(x => x.id === tr.jameyaId);
+    if (j) {
+      if (tr.type === 'jameyaPayout') { if (j.collectedTxId === tr.id) { j.collectedMonth = null; j.collectedTxId = null; } }
+      else if (Array.isArray(j.paid)) j.paid = j.paid.filter(p => p.txId !== tr.id);
+    }
+  }
+  if (tr.type === 'reimbursement' && tr.receivableId) {
+    const o = (state.owedToYou || []).find(x => x.id === tr.receivableId);
+    if (o) {
+      o.paidAmount = Math.max(0, Math.round(((Number(o.paidAmount) || 0) - (Number(tr.amount) || 0)) * 100) / 100);
+      if (Array.isArray(o.payments)) {
+        const i = o.payments.map(p => Number(p.amount) || 0).lastIndexOf(Number(tr.amount) || 0);
+        if (i >= 0) o.payments.splice(i, 1);
+      }
+      o.returned = o.paidAmount >= (Number(o.amount) || 0) - 0.13;
+      if (!o.returned) delete o.returnedDate;
+    }
+  }
+  // A payment that created a "money someone owes me" row: drop the row, or keep it as a
+  // plain debt when part of it was already paid back.
+  const owed = (state.owedToYou || []).find(x => x.linkedTxId === tr.id);
+  if (owed) {
+    if ((Number(owed.paidAmount) || 0) > 0) owed.linkedTxId = null;
+    else state.owedToYou = (state.owedToYou || []).filter(x => x.id !== owed.id);
+  }
+  state.transactions = state.transactions.filter(t => t.id !== tr.id);
 }
 /** Initial (synchronous) content of the receipt area, before any signed-URL fetch. */
 function receiptAreaPlaceholder(tr) {
@@ -2206,12 +2477,24 @@ async function removeReceiptFromTx(id) {
 }
 function deleteTx(id) {
   const tr = state.transactions.find(t=>t.id===id);
-  if (tr) {
-    if (tr.cashPaid) applyCashMovement(tr.cashPaid, tr.cashChange, -1); // put the bills/coins back
-    if (tr.receiptPath && window.SB) window.SB.deleteReceipt(tr.receiptPath);
-    if (tr.receiptPendingLocal) deletePendingReceipt(tr.id);
+  if (!tr) return;
+  const ar = isArabic(), cur = state.settings.currency;
+  const pair = goalPairOf(tr);
+  const linked = txLinkedLabel(tr);
+  const msg = (ar ? `تحذف "${txTitle(tr)}" (${fmt(tr.amount)} ${cur})؟` : `Delete "${txTitle(tr)}" (${fmt(tr.amount)} ${cur})?`)
+    + (pair ? (ar ? '\n\nدي نص حركة توفير، فالنص التاني هيتشال معاها.' : '\n\nThis is one half of a savings movement, so the other half goes too.') : '')
+    + (linked ? (ar ? '\n\n' + linked + ' — الربط هيتشال.' : '\n\n' + linked + ' — the link is cleared.') : '');
+  if (!confirm(msg)) return;
+  // A goal deposit is two rows; the goal's own balance follows whichever half is a goal row.
+  const goalTx = [tr, pair].find(t => t && (t.type === 'goalSave' || t.type === 'goalWithdraw'));
+  const goalAdjust = goalTx ? (goalTx.type === 'goalSave' ? -(Number(goalTx.amount) || 0) : (Number(goalTx.amount) || 0)) : 0;
+  [tr, pair].forEach(t => { if (t) removeTxRecord(t); });
+  if (goalAdjust) {
+    const g = state.savingsGoals.find(x => x.id === goalTx.goalId);
+    if (g) g.current = Math.max(0, Math.round(((Number(g.current) || 0) + goalAdjust) * 100) / 100);
   }
-  state.transactions = state.transactions.filter(t=>t.id!==id); saveState(); closeSheet(); toast(t('deletedSuccess')); render();
+  recalcEnvelopeBalances();
+  saveState(); closeSheet(); toast(t('deletedSuccess')); render();
 }
 
 /* ============================== REPORTS ============================== */
@@ -2751,7 +3034,7 @@ function renderSettings() {
       <div class="settings-row" style="cursor:pointer;" onclick="resetApp()"><div class="st" style="color:var(--bad);">${t('resetApp')}</div></div>
     </div>
     <p class="small-note" style="text-align:center; margin-top:6px;">🔒 ${t('offlineNote')}</p>
-    <p class="small-note" style="text-align:center;">${t('appName')} · v1.4</p>
+    <p class="small-note" style="text-align:center;">${t('appName')} · v1.5</p>
   `;
 }
 function setSetting(key, val) { state.settings[key] = val; saveState(); render(); }
